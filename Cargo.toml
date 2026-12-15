@@ -1,0 +1,23 @@
+[package]
+name = "nolive"
+version = "0.1.0"
+edition = "2024"
+description = "Hide macOS 27.3+ Live Activities and fallback menu bar indicator natively in Rust + Objective-C++"
+license = "MIT"
+repository = "https://github.com/syscl/NoLive"
+
+[[bin]]
+name = "nolive"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.12"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

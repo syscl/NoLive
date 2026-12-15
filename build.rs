@@ -1,0 +1,37 @@
+fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let info_plist = std::path::Path::new(&manifest_dir).join("Info.plist");
+
+        println!("cargo:rerun-if-changed=src/macos_bridge.mm");
+        println!("cargo:rerun-if-changed=Info.plist");
+
+        cc::Build::new()
+            .cpp(true)
+            .file("src/macos_bridge.mm")
+            .flag("-ObjC++")
+            .flag("-fobjc-arc")
+            .flag("-std=c++17")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("nolive_macos_bridge");
+
+        // Embed Info.plist directly into the Mach-O binary (`__TEXT,__info_plist`)
+        // so CFBundleIdentifier and LSUIElement work even when invoked standalone.
+        println!(
+            "cargo:rustc-link-arg-bin=nolive=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            info_plist.display()
+        );
+
+        for fw in [
+            "AppKit",
+            "ApplicationServices",
+            "CoreFoundation",
+            "CoreGraphics",
+            "Foundation",
+        ] {
+            println!("cargo:rustc-link-lib=framework={fw}");
+        }
+    }
+}

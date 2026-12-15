@@ -1,0 +1,65 @@
+name: Functional Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-tests:
+    name: Unit & CLI Smoke Tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+        run: cargo test --locked
+
+      - name: Build release binary & verify embedded Info.plist
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+        run: |
+          cargo build --locked --release
+          plist="$(/usr/bin/otool -P target/release/nolive)"
+          /usr/bin/grep -q "io.nolive.app" <<< "$plist"
+          /usr/bin/grep -q "LSUIElement" <<< "$plist"
+
+      - name: CLI smoke tests
+        run: |
+          ./target/release/nolive --version
+          ./target/release/nolive --help | /usr/bin/grep -q "USAGE:"
+          json="$(./target/release/nolive status --json)"
+          echo "$json"
+          /usr/bin/python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["bundle_id"] == "io.nolive.app"' "$json"
+
+  installer-smoke:
+    name: Installer Script Smoke Test (macOS /bin/bash 3.2)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test install-macos.sh under stock /bin/bash (3.2)
+        run: |
+          /bin/bash -euo pipefail -c '
+            if /bin/bash scripts/install-macos.sh help >/dev/null 2>&1; then
+              echo "error: expected help to exit 2" >&2
+              exit 1
+            fi
+            /bin/bash scripts/install-macos.sh status >/dev/null
+          '
