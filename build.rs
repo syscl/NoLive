@@ -27,6 +27,7 @@ fn main() {
         for fw in [
             "AppKit",
             "ApplicationServices",
+            "CoreAudio",
             "CoreFoundation",
             "CoreGraphics",
             "Foundation",
