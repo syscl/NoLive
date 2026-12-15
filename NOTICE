@@ -1,0 +1,14 @@
+NoLive: Native macOS 27.3+ Live Activity & Fallback Menu Bar Indicator Hider
+Copyright (c) 2026 NoLive Contributors (syscl)
+
+This project's source code (all Rust, Objective-C++, build scripts, packaging
+scripts, and documentation) is licensed under the GNU General Public License
+v3.0 only (GPL-3.0-only). See the accompanying `LICENSE` file for the full text.
+
+REQUIRED ATTRIBUTION NOTICE (GPLv3 Section 7(b)):
+Any redistribution, fork, or derivative work of this software MUST preserve
+this NOTICE file and credit the upstream NoLive project:
+
+  - Project Name                : NoLive
+  - Repository                  : https://github.com/syscl/NoLive
+  - Original Author / Maintainer: syscl (and NoLive Contributors)

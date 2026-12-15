@@ -101,4 +101,4 @@ Holding an `MBAssessmentModeAssertion` sets `isInAssessmentMode` in `MenuBarAgen
 
 ## License
 
-MIT
+GNU General Public License v3.0 only (`GPL-3.0-only`). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
