@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Fast Lint (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Parse shell scripts & run ShellCheck
+        run: |
+          /bin/sh -n scripts/install.sh
+          /bin/bash -n scripts/install-macos.sh
+          shellcheck -S error scripts/*.sh
+
+      - name: Validate Info.plist XML
+        run: |
+          python3 -c 'import pathlib, plistlib; d = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); assert d["CFBundleIdentifier"] == "io.nolive.app"'
+
+      - name: Install Rust toolchain (fmt + metadata)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Verify Cargo.toml & Cargo.lock
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - name: Check formatting (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+  macos:
+    name: Build, Clippy & Tests (macOS)
+    needs: lint
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate plist & scripts under stock macOS /bin/bash (3.2)
+        run: |
+          /usr/bin/plutil -lint Info.plist
+          /bin/sh -n scripts/install.sh
+          /bin/bash --version
+          /bin/bash -n scripts/install-macos.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Type-check Rust + ObjC++ (-D warnings)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --locked --all-targets
+
+      - name: Clippy correctness lint
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary & verify embedded Info.plist
+        run: |
+          cargo build --locked --release
+          plist="$(/usr/bin/otool -P target/release/nolive)"
+          /usr/bin/grep -q "io.nolive.app" <<< "$plist"
+          /usr/bin/grep -q "LSUIElement" <<< "$plist"
+          /usr/bin/grep -q "CFBundleIconFile" <<< "$plist"
+
+      - name: CLI & installer smoke tests
+        run: |
+          ./target/release/nolive --version
+          ./target/release/nolive --help | /usr/bin/grep -q "USAGE:"
+          json="$(./target/release/nolive status --json)"
+          echo "$json"
+          /usr/bin/python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["bundle_id"] == "io.nolive.app"' "$json"
+
+          if /bin/bash scripts/install-macos.sh help >/dev/null 2>&1; then
+            echo "error: expected help to exit 2" >&2
+            exit 1
+          fi
+          /bin/bash scripts/install-macos.sh status >/dev/null
