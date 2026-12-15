@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <notify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------------------
 // Private API Declarations (dynamically loaded via dlopen)
@@ -382,6 +385,211 @@ static BOOL is_any_audio_output_running() {
     return NO;
 }
 
+static NSString *const kFocusBookmarkDefaultsKey = @"NoLiveFocusDatabaseBookmark";
+
+enum class NoLiveFocusStatus : int32_t {
+    Unavailable = 0,
+    Inactive = 1,
+    Active = 2,
+};
+
+struct NoLiveFocusSnapshot {
+    NoLiveFocusStatus status = NoLiveFocusStatus::Unavailable;
+    NSString *modeName = nil;
+    NSString *symbolName = nil;
+};
+
+static NSURL *focus_db_directory_url() {
+    NSString *home = NSHomeDirectory();
+    return [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Library/DoNotDisturb/DB"]
+                      isDirectory:YES];
+}
+
+static NSURL * _Nullable activate_stored_focus_bookmark() {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults synchronize];
+    NSData *bookmarkData = [defaults dataForKey:kFocusBookmarkDefaultsKey];
+    if (!bookmarkData) return nil;
+
+    BOOL isStale = NO;
+    NSError *err = nil;
+    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmarkData
+                                           options:NSURLBookmarkResolutionWithSecurityScope
+                                     relativeToURL:nil
+                               bookmarkDataIsStale:&isStale
+                                             error:&err];
+    if (!url) {
+        url = [NSURL URLByResolvingBookmarkData:bookmarkData
+                                        options:0
+                                  relativeToURL:nil
+                            bookmarkDataIsStale:&isStale
+                                          error:&err];
+    }
+    if (!url) return nil;
+
+    [url startAccessingSecurityScopedResource];
+    if (isStale) {
+        NSData *refreshed = [url bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
+                          includingResourceValuesForKeys:nil
+                                           relativeToURL:nil
+                                                   error:nil];
+        if (!refreshed) {
+            refreshed = [url bookmarkDataWithOptions:0
+                      includingResourceValuesForKeys:nil
+                                       relativeToURL:nil
+                                               error:nil];
+        }
+        if (refreshed) {
+            [defaults setObject:refreshed forKey:kFocusBookmarkDefaultsKey];
+            [defaults synchronize];
+        }
+    }
+    return url;
+}
+
+static BOOL request_focus_db_folder_via_panel() {
+    NSURL *targetDir = focus_db_directory_url();
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    panel.canCreateDirectories = NO;
+    panel.directoryURL = [targetDir URLByDeletingLastPathComponent];
+    panel.title = @"Allow Access to Focus";
+    panel.message = @"Select the “DB” folder so NoLive can show your active Focus Mode icon. NoLive receives read-only access to this folder only.";
+    panel.prompt = @"Allow Access";
+
+    [NSApp activateIgnoringOtherApps:YES];
+    NSModalResponse response = [panel runModal];
+    if (response != NSModalResponseOK || !panel.URL) {
+        return NO;
+    }
+
+    NSURL *picked = panel.URL.URLByStandardizingPath;
+    if (![picked.path isEqualToString:targetDir.URLByStandardizingPath.path]) {
+        return NO;
+    }
+
+    NSData *bookmark = [picked bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
+                        includingResourceValuesForKeys:nil
+                                         relativeToURL:nil
+                                                 error:nil];
+    if (!bookmark) {
+        bookmark = [picked bookmarkDataWithOptions:0
+                    includingResourceValuesForKeys:nil
+                                     relativeToURL:nil
+                                             error:nil];
+    }
+    if (bookmark) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:bookmark forKey:kFocusBookmarkDefaultsKey];
+        [defaults synchronize];
+    }
+
+    [picked startAccessingSecurityScopedResource];
+    NSString *assertionsPath = [targetDir.path stringByAppendingPathComponent:@"Assertions.json"];
+    BOOL readable = [[NSFileManager defaultManager] isReadableFileAtPath:assertionsPath];
+    [picked stopAccessingSecurityScopedResource];
+    return readable;
+}
+
+static NoLiveFocusSnapshot parse_focus_db_data(NSData * _Nullable configData,
+                                               NSData * _Nullable assertionsData) {
+    NoLiveFocusSnapshot result;
+    if (!configData || !assertionsData) return result;
+
+    id configRootObj = [NSJSONSerialization JSONObjectWithData:configData options:0 error:nil];
+    id assertRootObj = [NSJSONSerialization JSONObjectWithData:assertionsData options:0 error:nil];
+    if (![configRootObj isKindOfClass:[NSDictionary class]] ||
+        ![assertRootObj isKindOfClass:[NSDictionary class]]) {
+        return result;
+    }
+
+    NSDictionary *configRoot = (NSDictionary *)configRootObj;
+    NSDictionary *assertRoot = (NSDictionary *)assertRootObj;
+    id configPartitionsObj = configRoot[@"data"];
+    id assertPartitionsObj = assertRoot[@"data"];
+    if (![configPartitionsObj isKindOfClass:[NSArray class]] ||
+        ![assertPartitionsObj isKindOfClass:[NSArray class]]) {
+        return result;
+    }
+
+    // Build modeIdentifier -> {name, symbol} lookup from ModeConfigurations.json
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *modesByID =
+        [NSMutableDictionary dictionary];
+    for (id partObj in (NSArray *)configPartitionsObj) {
+        if (![partObj isKindOfClass:[NSDictionary class]]) continue;
+        id modeConfigsObj = ((NSDictionary *)partObj)[@"modeConfigurations"];
+        if (![modeConfigsObj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *modeConfigs = (NSDictionary *)modeConfigsObj;
+        for (id keyObj in modeConfigs) {
+            id entryObj = modeConfigs[keyObj];
+            if (![entryObj isKindOfClass:[NSDictionary class]]) continue;
+            id modeObj = ((NSDictionary *)entryObj)[@"mode"];
+            if (![modeObj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *mode = (NSDictionary *)modeObj;
+            id identObj = mode[@"modeIdentifier"];
+            id nameObj = mode[@"name"];
+            if (![identObj isKindOfClass:[NSString class]] ||
+                ![nameObj isKindOfClass:[NSString class]]) {
+                continue;
+            }
+            NSString *ident = (NSString *)identObj;
+            NSString *name = [(NSString *)nameObj
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (ident.length == 0 || name.length == 0) continue;
+            id symObj = mode[@"symbolImageName"];
+            NSString *sym = [symObj isKindOfClass:[NSString class]] ? (NSString *)symObj : @"";
+            modesByID[ident] = @{@"name": name, @"symbol": sym};
+        }
+    }
+
+    // Inspect ONLY storeAssertionRecords (never storeInvalidationRecords, which hold ended sessions).
+    NSString *activeModeID = nil;
+    for (id partObj in (NSArray *)assertPartitionsObj) {
+        if (![partObj isKindOfClass:[NSDictionary class]]) continue;
+        id recordsObj = ((NSDictionary *)partObj)[@"storeAssertionRecords"];
+        if (!recordsObj) continue;
+        if (![recordsObj isKindOfClass:[NSArray class]]) {
+            return result; // Unrecognized schema
+        }
+        for (id recObj in (NSArray *)recordsObj) {
+            if (![recObj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *rec = (NSDictionary *)recObj;
+            id assertionObj = rec[@"assertion"] ?: rec;
+            if (![assertionObj isKindOfClass:[NSDictionary class]]) continue;
+            id detailsObj = ((NSDictionary *)assertionObj)[@"assertionDetails"];
+            if (![detailsObj isKindOfClass:[NSDictionary class]]) continue;
+            id modeIDObj = ((NSDictionary *)detailsObj)[@"assertionDetailsModeIdentifier"];
+            if ([modeIDObj isKindOfClass:[NSString class]] && ((NSString *)modeIDObj).length > 0) {
+                activeModeID = (NSString *)modeIDObj;
+                break;
+            }
+        }
+        if (activeModeID) break;
+    }
+
+    if (!activeModeID) {
+        result.status = NoLiveFocusStatus::Inactive;
+        return result;
+    }
+
+    result.status = NoLiveFocusStatus::Active;
+    NSDictionary<NSString *, NSString *> *meta = modesByID[activeModeID];
+    result.modeName = (meta && meta[@"name"].length > 0) ? meta[@"name"] : @"Focus";
+    result.symbolName = (meta && meta[@"symbol"].length > 0) ? meta[@"symbol"] : @"moon.fill";
+    return result;
+}
+
+static NoLiveFocusSnapshot read_current_focus_snapshot() {
+    NSURL *dir = focus_db_directory_url();
+    NSURL *cfgURL = [dir URLByAppendingPathComponent:@"ModeConfigurations.json"];
+    NSURL *assertURL = [dir URLByAppendingPathComponent:@"Assertions.json"];
+    NSData *cfgData = [NSData dataWithContentsOfURL:cfgURL options:NSDataReadingMappedIfSafe error:nil];
+    NSData *assertData = [NSData dataWithContentsOfURL:assertURL options:NSDataReadingMappedIfSafe error:nil];
+    return parse_focus_db_data(cfgData, assertData);
+}
+
 static NSDictionary * _Nullable pick_closest_match(NSArray<NSDictionary *> *matches, CGPoint nearPoint) {
     if (matches.count == 0) return nil;
     NSDictionary *best = matches.firstObject;
@@ -523,6 +731,7 @@ struct NoLiveDaemonConfig {
     bool auto_hide_live_activity;
     bool clock_passthrough;
     bool now_playing_proxy;
+    bool focus_proxy;
     bool verbose;
     const char *const *excluded_bundles;
     size_t excluded_bundles_len;
@@ -535,6 +744,7 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, assign) BOOL autoHideLiveActivity;
 @property (nonatomic, assign) BOOL clockPassthrough;
 @property (nonatomic, assign) BOOL nowPlayingProxy;
+@property (nonatomic, assign) BOOL focusProxy;
 @property (nonatomic, assign) BOOL verbose;
 @property (nonatomic, copy) NSSet<NSString *> *excludedBundles;
 @property (nonatomic, copy) NSSet<NSString *> *extraAllowedBundles;
@@ -565,6 +775,19 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, copy, nullable) AudioObjectPropertyListenerBlock audioSystemListenerBlock;
 @property (nonatomic, copy, nullable) AudioObjectPropertyListenerBlock audioDeviceListenerBlock;
 
+@property (nonatomic, strong, nullable) NSStatusItem *focusStatusItem;
+@property (nonatomic, strong, nullable) NSURL *focusScopedURL;
+@property (nonatomic, strong, nullable) dispatch_source_t focusPollTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t focusDirVnodeSource;
+@property (nonatomic, assign) int32_t lastFocusStatus;
+@property (nonatomic, copy, nullable) NSString *lastFocusModeName;
+@property (nonatomic, copy, nullable) NSString *lastFocusSymbolName;
+@property (nonatomic, assign) uint64_t lastAssertionsMtimeSec;
+@property (nonatomic, assign) uint64_t lastAssertionsMtimeNsec;
+@property (nonatomic, assign) uint64_t lastAssertionsInode;
+@property (nonatomic, assign) uint64_t lastAssertionsSize;
+@property (nonatomic, assign) BOOL hasLastAssertionsStat;
+
 @property (nonatomic, strong) NSMutableArray<id> *workspaceObservers;
 @property (nonatomic, strong, nullable) id clockMonitor;
 @property (nonatomic, assign) int eventTapNotifyToken;
@@ -583,7 +806,9 @@ struct NoLiveDaemonConfig {
     _autoHideLiveActivity = cfg->auto_hide_live_activity ? YES : NO;
     _clockPassthrough = cfg->clock_passthrough ? YES : NO;
     _nowPlayingProxy = cfg->now_playing_proxy ? YES : NO;
+    _focusProxy = cfg->focus_proxy ? YES : NO;
     _verbose = cfg->verbose ? YES : NO;
+    _lastFocusStatus = -1;
 
     NSMutableSet<NSString *> *excluded = [NSMutableSet set];
     for (size_t i = 0; i < cfg->excluded_bundles_len; ++i) {
@@ -653,6 +878,9 @@ struct NoLiveDaemonConfig {
             if (self.nowPlayingProxy) {
                 [self installNowPlayingStatusItem];
             }
+            if (self.focusProxy) {
+                [self installFocusStatusItem];
+            }
             [self applyRestrictionForce:YES];
         } else {
             [self logError:@"MenuBarClientCore is unavailable on this macOS version."];
@@ -660,11 +888,12 @@ struct NoLiveDaemonConfig {
     }
 
     if (self.verbose) {
-        [self logInfo:[NSString stringWithFormat:@"daemon active (live_auto_hide=%d, hide_menubar=%d, clock_passthrough=%d, now_playing=%d, ax_trusted=%d)",
+        [self logInfo:[NSString stringWithFormat:@"daemon active (live_auto_hide=%d, hide_menubar=%d, clock_passthrough=%d, now_playing=%d, focus=%d, ax_trusted=%d)",
                        self.autoHideLiveActivity,
                        self.hideMenubar,
                        self.clockPassthrough,
                        self.nowPlayingProxy,
+                       self.focusProxy,
                        AXIsProcessTrusted()]];
     }
 }
@@ -683,6 +912,7 @@ struct NoLiveDaemonConfig {
     self.hasClickedClockFrame = NO;
     self.liftedForNowPlaying = NO;
 
+    [self removeFocusStatusItem];
     [self cancelNowPlayingAudioTimers];
     [self removeAudioOutputListeners];
 
@@ -1546,12 +1776,256 @@ struct NoLiveDaemonConfig {
             return;
         }
 
-        if (elapsed >= 2.2) {
+        if (elapsed >= 2.5) {
             [strongSelf finishNowPlayingSessionWithReason:@"no-popover-opened"];
         }
     });
     dispatch_resume(timer);
     self.nowPlayingWatchTimer = timer;
+}
+
+// MARK: - Stage 5 Focus Mode Stand-In (Folder-Scoped ~/Library/DoNotDisturb/DB)
+
+- (void)installFocusStatusItem {
+    if (self.focusStatusItem) return;
+
+    self.focusScopedURL = activate_stored_focus_bookmark();
+
+    NSStatusItem *item =
+        [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    item.autosaveName = @"NoLive.Focus";
+    if (item.button) {
+        item.button.target = self;
+        item.button.action = @selector(handleFocusButtonAction:);
+        [item.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
+    }
+    self.focusStatusItem = item;
+
+    [self refreshFocusStateForce:YES];
+    [self installFocusWatchers];
+}
+
+- (void)removeFocusStatusItem {
+    if (self.focusPollTimer) {
+        dispatch_source_cancel(self.focusPollTimer);
+        self.focusPollTimer = nil;
+    }
+    if (self.focusDirVnodeSource) {
+        dispatch_source_cancel(self.focusDirVnodeSource);
+        self.focusDirVnodeSource = nil;
+    }
+    if (self.focusStatusItem) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:self.focusStatusItem];
+        self.focusStatusItem = nil;
+    }
+    if (self.focusScopedURL) {
+        [self.focusScopedURL stopAccessingSecurityScopedResource];
+        self.focusScopedURL = nil;
+    }
+    self.hasLastAssertionsStat = NO;
+}
+
+- (void)installFocusDirVnodeWatcher {
+    if (self.focusDirVnodeSource) return;
+    NSString *dbPath = focus_db_directory_url().path;
+    int fd = open(dbPath.fileSystemRepresentation, O_EVTONLY);
+    if (fd < 0) return;
+
+    __weak NoLiveDaemonController *weakSelf = self;
+    dispatch_source_t src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_VNODE,
+        (uintptr_t)fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_ATTRIB | DISPATCH_VNODE_DELETE,
+        dispatch_get_main_queue());
+    dispatch_source_set_event_handler(src, ^{
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.running) {
+            [strongSelf refreshFocusStateForce:NO];
+        }
+    });
+    dispatch_source_set_cancel_handler(src, ^{
+        close(fd);
+    });
+    dispatch_resume(src);
+    self.focusDirVnodeSource = src;
+}
+
+- (void)installFocusWatchers {
+    [self installFocusDirVnodeWatcher];
+
+    if (self.focusPollTimer) return;
+    __weak NoLiveDaemonController *weakSelf = self;
+    dispatch_source_t timer =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                              2 * NSEC_PER_SEC,
+                              500 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.running) return;
+        // If user just granted Focus DB via `nolive grant-focus`, pick up the new bookmark.
+        if (strongSelf.lastFocusStatus == static_cast<int32_t>(NoLiveFocusStatus::Unavailable)) {
+            if (!strongSelf.focusScopedURL) {
+                strongSelf.focusScopedURL = activate_stored_focus_bookmark();
+            }
+            if (!strongSelf.focusDirVnodeSource) {
+                [strongSelf installFocusDirVnodeWatcher];
+            }
+        }
+        [strongSelf refreshFocusStateForce:NO];
+    });
+    dispatch_resume(timer);
+    self.focusPollTimer = timer;
+}
+
+- (void)setFocusStatusImageNamed:(NSString *)symbolName tooltip:(NSString *)tooltip {
+    NSStatusBarButton *button = self.focusStatusItem.button;
+    if (!button) return;
+
+    NSImage *img = symbolName.length > 0
+        ? [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:tooltip]
+        : nil;
+    if (!img) {
+        img = [NSImage imageWithSystemSymbolName:@"moon.fill" accessibilityDescription:tooltip];
+    }
+    if (img) {
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:14.0
+                                                            weight:NSFontWeightRegular];
+        img = [img imageWithSymbolConfiguration:cfg] ?: img;
+        [img setTemplate:YES];
+        button.image = img;
+        button.title = @"";
+    } else {
+        button.title = @"☾";
+    }
+    button.toolTip = tooltip;
+}
+
+- (void)refreshFocusStateForce:(BOOL)force {
+    if (!self.focusStatusItem) return;
+
+    NSString *assertPath =
+        [focus_db_directory_url().path stringByAppendingPathComponent:@"Assertions.json"];
+    struct stat st;
+    if (stat(assertPath.fileSystemRepresentation, &st) == 0) {
+        uint64_t mSec = static_cast<uint64_t>(st.st_mtimespec.tv_sec);
+        uint64_t mNsec = static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+        uint64_t ino = static_cast<uint64_t>(st.st_ino);
+        uint64_t sz = static_cast<uint64_t>(st.st_size);
+        if (!force && self.hasLastAssertionsStat &&
+            self.lastFocusStatus != static_cast<int32_t>(NoLiveFocusStatus::Unavailable) &&
+            mSec == self.lastAssertionsMtimeSec &&
+            mNsec == self.lastAssertionsMtimeNsec &&
+            ino == self.lastAssertionsInode &&
+            sz == self.lastAssertionsSize) {
+            return;
+        }
+        self.lastAssertionsMtimeSec = mSec;
+        self.lastAssertionsMtimeNsec = mNsec;
+        self.lastAssertionsInode = ino;
+        self.lastAssertionsSize = sz;
+        self.hasLastAssertionsStat = YES;
+    } else {
+        self.hasLastAssertionsStat = NO;
+    }
+
+    NoLiveFocusSnapshot snap = read_current_focus_snapshot();
+    int32_t newStatus = static_cast<int32_t>(snap.status);
+    BOOL changed = (newStatus != self.lastFocusStatus) ||
+                   (snap.modeName != self.lastFocusModeName &&
+                    ![snap.modeName isEqualToString:self.lastFocusModeName]) ||
+                   (snap.symbolName != self.lastFocusSymbolName &&
+                    ![snap.symbolName isEqualToString:self.lastFocusSymbolName]);
+    if (!force && !changed) return;
+
+    self.lastFocusStatus = newStatus;
+    self.lastFocusModeName = snap.modeName;
+    self.lastFocusSymbolName = snap.symbolName;
+
+    switch (snap.status) {
+        case NoLiveFocusStatus::Unavailable:
+            [self setFocusStatusImageNamed:@"moon"
+                                   tooltip:@"Focus — click to allow access (NoLive)"];
+            self.focusStatusItem.visible = YES;
+            [self logInfo:@"Focus DB unavailable; showing grant prompt icon"];
+            break;
+        case NoLiveFocusStatus::Inactive:
+            self.focusStatusItem.visible = NO;
+            [self logInfo:@"Focus inactive; hiding Focus icon"];
+            break;
+        case NoLiveFocusStatus::Active: {
+            NSString *name = snap.modeName.length > 0 ? snap.modeName : @"Focus";
+            NSString *sym = snap.symbolName.length > 0 ? snap.symbolName : @"moon.fill";
+            [self setFocusStatusImageNamed:sym
+                                   tooltip:[NSString stringWithFormat:@"%@ (NoLive)", name]];
+            self.focusStatusItem.visible = YES;
+            [self logInfo:[NSString stringWithFormat:@"Focus active: %@ (%@)", name, sym]];
+            break;
+        }
+    }
+}
+
+- (void)handleFocusButtonAction:(id)sender {
+    (void)sender;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Focus"];
+    NoLiveFocusStatus st = static_cast<NoLiveFocusStatus>(self.lastFocusStatus);
+
+    NSString *statusTitle = @"Focus status unavailable";
+    if (st == NoLiveFocusStatus::Inactive) {
+        statusTitle = @"Focus is Off";
+    } else if (st == NoLiveFocusStatus::Active) {
+        NSString *name = self.lastFocusModeName.length > 0 ? self.lastFocusModeName : @"Focus";
+        statusTitle = [NSString stringWithFormat:@"%@ is On", name];
+    }
+    NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:statusTitle action:nil keyEquivalent:@""];
+    header.enabled = NO;
+    [menu addItem:header];
+
+    if (st == NoLiveFocusStatus::Unavailable) {
+        NSMenuItem *grantItem =
+            [[NSMenuItem alloc] initWithTitle:@"Allow Access to Focus…"
+                                       action:@selector(menuGrantFocusAccess:)
+                                keyEquivalent:@""];
+        grantItem.target = self;
+        [menu addItem:grantItem];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *settingsItem =
+        [[NSMenuItem alloc] initWithTitle:@"Focus Settings…"
+                                   action:@selector(menuOpenFocusSettings:)
+                            keyEquivalent:@""];
+    settingsItem.target = self;
+    [menu addItem:settingsItem];
+
+    if (self.focusStatusItem) {
+        self.focusStatusItem.menu = menu;
+        [self.focusStatusItem.button performClick:nil];
+        self.focusStatusItem.menu = nil;
+    }
+}
+
+- (void)menuGrantFocusAccess:(id)sender {
+    (void)sender;
+    if (request_focus_db_folder_via_panel()) {
+        if (self.focusScopedURL) {
+            [self.focusScopedURL stopAccessingSecurityScopedResource];
+        }
+        self.focusScopedURL = activate_stored_focus_bookmark();
+        [self installFocusDirVnodeWatcher];
+        [self refreshFocusStateForce:YES];
+    }
+}
+
+- (void)menuOpenFocusSettings:(id)sender {
+    (void)sender;
+    NSURL *url = [NSURL URLWithString:
+        @"x-apple.systempreferences:com.apple.Focus-Settings.extension"];
+    if (url) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
 }
 
 @end
@@ -1654,6 +2128,53 @@ void nolive_enumerate_clients(NoLiveClientCallback cb, void *ctx) {
             bool hidden = api.get_hidden ? api.get_hidden((__bridge CFStringRef)clientID) : false;
             cb(clientID.UTF8String, name.UTF8String, hidden, ctx);
         }
+    }
+}
+
+bool nolive_focus_db_readable(void) {
+    @autoreleasepool {
+        NSURL *scoped = activate_stored_focus_bookmark();
+        NSString *assertionsPath =
+            [focus_db_directory_url().path stringByAppendingPathComponent:@"Assertions.json"];
+        BOOL readable = [[NSFileManager defaultManager] isReadableFileAtPath:assertionsPath];
+        if (scoped) {
+            [scoped stopAccessingSecurityScopedResource];
+        }
+        return readable ? true : false;
+    }
+}
+
+bool nolive_request_focus_db_access(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        return request_focus_db_folder_via_panel() ? true : false;
+    }
+}
+
+int32_t nolive_parse_focus_json_for_test(const char *config_json,
+                                         size_t config_len,
+                                         const char *assertions_json,
+                                         size_t assertions_len,
+                                         char *name_buf,
+                                         size_t name_cap,
+                                         char *symbol_buf,
+                                         size_t symbol_cap) {
+    @autoreleasepool {
+        NSData *cfgData = (config_json && config_len > 0)
+            ? [NSData dataWithBytes:config_json length:config_len]
+            : nil;
+        NSData *assertData = (assertions_json && assertions_len > 0)
+            ? [NSData dataWithBytes:assertions_json length:assertions_len]
+            : nil;
+        NoLiveFocusSnapshot snap = parse_focus_db_data(cfgData, assertData);
+        if (name_buf && name_cap > 0) {
+            strlcpy(name_buf, snap.modeName ? snap.modeName.UTF8String : "", name_cap);
+        }
+        if (symbol_buf && symbol_cap > 0) {
+            strlcpy(symbol_buf, snap.symbolName ? snap.symbolName.UTF8String : "", symbol_cap);
+        }
+        return static_cast<int32_t>(snap.status);
     }
 }
 
