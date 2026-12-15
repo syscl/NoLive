@@ -44,6 +44,8 @@ Requires Rust (`cargo`) and Apple Command Line Tools (`xcode-select --install`)�
 ```bash
 nolive status                 # Check API availability, LaunchAgent, and detected apps
 nolive grant                  # Optional: enable Clock → Notification Center & 1-click Now Playing
+nolive grant-focus            # Optional: grant folder-only Focus DB access for --focus (no FDA)
+nolive install --focus        # Optional: show active Focus Mode / Do Not Disturb icon
 nolive install --now-playing  # Optional: keep a Now Playing play icon in the menu bar
 nolive hide [CLIENT_ID...]    # Hide Live Activity for all detected apps (or specific IDs)
 nolive show [CLIENT_ID...]    # Restore Live Activity for all detected apps (or specific IDs)
@@ -60,7 +62,8 @@ bash scripts/install-macos.sh uninstall
 
 Pass extra flags to `nolive daemon` or `nolive install`:
 
-- `--now-playing` — Show a native play icon (`play.circle`) only while audio is playing (auto-hides when silent), opening Apple's native Now Playing scrubber popover on click
+- `--focus` — Show the active Focus Mode / Do Not Disturb icon in the menu bar (auto-hides when Focus is off; uses folder-only read access to `~/Library/DoNotDisturb/DB` via `nolive grant-focus`, no Full Disk Access required)
+- `--now-playing` — Show a native play icon (`play.circle`) only while audio is playing (auto-hides when silent), expanding Apple's native Now Playing Live Activity scrubber on click
 - `--live-only` — Only auto-hide Live Activities (do not hide the fallback menu bar icon)
 - `--menubar-only` — Only hide the fallback menu bar icon (do not auto-hide new Live Activities)
 - `--exclude <BUNDLE_ID>` — Hide an additional app's menu bar icon (repeatable)
@@ -105,8 +108,8 @@ Holding an `MBAssessmentModeAssertion` sets `isInAssessmentMode` in `MenuBarAgen
 
 When hiding `AXVisualSupportAgent`'s fallback icon via `MBAssessmentModeAssertion`, `MenuBarAgent` only permits **9 hardcoded system items** (`battery`, `bluetooth`, `clock`, `displays`, `keyboard`, `volume`, `wifi`, `screenMirroring`, and Control Center) and suppresses other standalone Control Center extras and Live Activities—including **Focus / Do Not Disturb**, **Now Playing**, **Spotlight**, **AirDrop**, **Time Machine**, **VPN**, and **Weather**.
 
-- If you rely on those standalone icons (like **Do Not Disturb**), run `nolive install --live-only` to hide only the persistent Protection Override Live Activity pill while keeping all Control Center items and other Live Activities native.
-- Otherwise, Focus and Now Playing remain accessible inside **Control Center** (which stays visible), or via `--now-playing`.
+- If you rely on those standalone icons (like **Do Not Disturb** / **Focus**), either enable NoLive's built-in stand-in (`nolive grant-focus && nolive install --focus`, which needs only read access to `~/Library/DoNotDisturb/DB`—no Full Disk Access), or run `nolive install --live-only` to hide only the persistent Protection Override Live Activity pill while keeping all Control Center items and other Live Activities native.
+- Otherwise, Focus and Now Playing remain accessible inside **Control Center** (which stays visible), or via `--focus` / `--now-playing`.
 
 ---
 

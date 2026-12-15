@@ -42,11 +42,15 @@ mod cli {
             auto_hide_live_activity: bool,
             clock_passthrough: bool,
             now_playing_proxy: bool,
+            focus_proxy: bool,
             verbose: bool,
             excluded_bundles: Vec<String>,
             allowed_bundles: Vec<String>,
         },
         Grant,
+        GrantFocus {
+            direct_ui: bool,
+        },
         Install {
             daemon_args: Vec<String>,
         },
@@ -72,10 +76,12 @@ COMMANDS:
     show [CLIENT_ID ...]      Restore Live Activity for all detected apps (or specified IDs)
     daemon [OPTIONS]          Run invisible background agent (auto-hide + menu bar hider)
     grant                     Prompt & open System Settings for clock-click passthrough
+    grant-focus               Grant folder-only access to ~/Library/DoNotDisturb/DB for --focus
     install [DAEMON_OPTS]     Install and start LaunchAgent (~/Library/LaunchAgents/io.nolive.agent.plist)
     uninstall                 Stop and remove LaunchAgent
 
 DAEMON OPTIONS:
+    --focus                   Show active Focus Mode / Do Not Disturb icon (auto-hides when off)
     --now-playing             Show a Now Playing play icon to open Apple's native music popover
     --live-only               Only auto-hide Live Activities (do not hide menu bar icon)
     --menubar-only            Only hide fallback menu bar icon (do not auto-hide new Live Activities)
@@ -88,8 +94,8 @@ EXAMPLES:
     nolive status
     nolive hide
     nolive show com.example.app
-    nolive install --now-playing
-    nolive daemon --now-playing --verbose
+    nolive install --focus --now-playing
+    nolive daemon --focus --verbose
 "
         );
     }
@@ -99,6 +105,7 @@ EXAMPLES:
         auto_hide_live_activity: bool,
         clock_passthrough: bool,
         now_playing_proxy: bool,
+        focus_proxy: bool,
         verbose: bool,
         excluded_bundles: Vec<String>,
         allowed_bundles: Vec<String>,
@@ -109,6 +116,7 @@ EXAMPLES:
         let mut auto_hide_live_activity = true;
         let mut clock_passthrough = true;
         let mut now_playing_proxy = false;
+        let mut focus_proxy = false;
         let mut verbose = false;
         let mut excluded_bundles = vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()];
         let mut allowed_bundles = Vec::new();
@@ -116,6 +124,9 @@ EXAMPLES:
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
+                "--focus" => {
+                    focus_proxy = true;
+                }
                 "--now-playing" => {
                     now_playing_proxy = true;
                 }
@@ -163,6 +174,7 @@ EXAMPLES:
             auto_hide_live_activity,
             clock_passthrough,
             now_playing_proxy,
+            focus_proxy,
             verbose,
             excluded_bundles,
             allowed_bundles,
@@ -201,6 +213,7 @@ EXAMPLES:
                     auto_hide_live_activity: f.auto_hide_live_activity,
                     clock_passthrough: f.clock_passthrough,
                     now_playing_proxy: f.now_playing_proxy,
+                    focus_proxy: f.focus_proxy,
                     verbose: f.verbose,
                     excluded_bundles: f.excluded_bundles,
                     allowed_bundles: f.allowed_bundles,
@@ -212,6 +225,16 @@ EXAMPLES:
                 }
                 Ok(Command::Grant)
             }
+            "grant-focus" => {
+                if !rest.is_empty() {
+                    return Err(format!(
+                        "unexpected arguments for grant-focus: {}",
+                        rest.join(" ")
+                    ));
+                }
+                Ok(Command::GrantFocus { direct_ui: false })
+            }
+            "--_grant-focus-ui" => Ok(Command::GrantFocus { direct_ui: true }),
             "install" => {
                 // Validate forwarded daemon options up front.
                 let _ = parse_daemon_flags(rest)?;
@@ -265,6 +288,7 @@ EXAMPLES:
         let live_api = bridge::live_activity_api_available();
         let menubar_api = bridge::menubar_api_available();
         let ax_trusted = bridge::is_ax_trusted();
+        let focus_readable = bridge::is_focus_db_readable();
         let agent_installed = launchagent::is_installed();
         let agent_loaded = launchagent::is_loaded();
         let clients = bridge::enumerate_clients();
@@ -280,13 +304,14 @@ EXAMPLES:
                 ));
             }
             println!(
-                r#"{{"version":{},"macos":{},"bundle_id":{},"live_activity_api":{},"menubar_api":{},"ax_trusted":{},"launchagent_installed":{},"launchagent_running":{},"clients":[{}]}}"#,
+                r#"{{"version":{},"macos":{},"bundle_id":{},"live_activity_api":{},"menubar_api":{},"ax_trusted":{},"focus_db_readable":{},"launchagent_installed":{},"launchagent_running":{},"clients":[{}]}}"#,
                 json_escape(VERSION),
                 json_escape(&macos),
                 json_escape(&bundle_id),
                 live_api,
                 menubar_api,
                 ax_trusted,
+                focus_readable,
                 agent_installed,
                 agent_loaded,
                 items.join(",")
@@ -318,6 +343,14 @@ EXAMPLES:
                 "granted"
             } else {
                 "not granted (optional; run `nolive grant`)"
+            }
+        );
+        println!(
+            "  Focus DB Access:      {}",
+            if focus_readable {
+                "granted"
+            } else {
+                "not granted (optional; run `nolive grant-focus`)"
             }
         );
         println!(
@@ -489,6 +522,7 @@ EXAMPLES:
                 auto_hide_live_activity,
                 clock_passthrough,
                 now_playing_proxy,
+                focus_proxy,
                 verbose,
                 excluded_bundles,
                 allowed_bundles,
@@ -498,6 +532,7 @@ EXAMPLES:
                     auto_hide_live_activity,
                     clock_passthrough,
                     now_playing_proxy,
+                    focus_proxy,
                     verbose,
                     excluded_bundles,
                     allowed_bundles,
@@ -510,9 +545,62 @@ EXAMPLES:
                     println!("Accessibility / System & App Protection Override is already granted.");
                 } else {
                     println!("Opened System Settings → Privacy & Security → System & App Protection Override.");
-                    println!("Enable NoLive so clicking the menu bar clock still opens Notification Center.");
+                    println!("Click '+' at the bottom-left and choose /Applications/NoLive.app (then toggle it on)");
+                    println!("so 1-click Now Playing and Clock → Notification Center work seamlessly.");
                 }
                 0
+            }
+            Command::GrantFocus { direct_ui } => {
+                let installed_bundle = ["/Applications/NoLive.app".to_owned()]
+                    .into_iter()
+                    .chain(
+                        std::env::var("HOME")
+                            .ok()
+                            .map(|h| format!("{h}/Applications/NoLive.app")),
+                    )
+                    .map(PathBuf::from)
+                    .find(|p| p.exists());
+
+                if !direct_ui
+                    && let Some(app_bundle) = installed_bundle
+                {
+                    // Launch via LaunchServices so macOS attributes the NSOpenPanel
+                    // folder grant directly to NoLive.app (io.nolive.app)
+                    // rather than the calling terminal/IDE.
+                    println!("Opening folder picker via {}…", app_bundle.display());
+                    println!("Select the 'DB' folder inside ~/Library/DoNotDisturb to grant read-only Focus access.");
+                    match std::process::Command::new("/usr/bin/open")
+                        .args([
+                            "-n",
+                            "-W",
+                            "-a",
+                            &app_bundle.to_string_lossy(),
+                            "--args",
+                            "--_grant-focus-ui",
+                        ])
+                        .status()
+                    {
+                        Ok(st) if st.success() => {
+                            println!("Focus folder grant completed. Enable with `nolive install --focus`.");
+                            return 0;
+                        }
+                        Ok(_) => {
+                            eprintln!("Focus folder grant was cancelled or did not select ~/Library/DoNotDisturb/DB.");
+                            return 1;
+                        }
+                        Err(e) => {
+                            eprintln!("error: failed to launch NoLive.app for Focus grant: {e}");
+                            return 1;
+                        }
+                    }
+                }
+                if bridge::request_focus_db_access() {
+                    println!("Granted read-only access to ~/Library/DoNotDisturb/DB.");
+                    0
+                } else {
+                    eprintln!("Focus folder grant was cancelled or could not read ~/Library/DoNotDisturb/DB/Assertions.json.");
+                    1
+                }
             }
             Command::Install { daemon_args } => match resolve_install_executable() {
                 Ok(exec_path) => match launchagent::install(&exec_path, &daemon_args) {
@@ -583,6 +671,7 @@ EXAMPLES:
         fn parses_daemon_flags_and_excludes() {
             let cmd = parse_args(&s(&[
                 "daemon",
+                "--focus",
                 "--now-playing",
                 "--exclude",
                 "com.example.extra",
@@ -599,10 +688,103 @@ EXAMPLES:
                     auto_hide_live_activity: true,
                     clock_passthrough: false,
                     now_playing_proxy: true,
+                    focus_proxy: true,
                     verbose: true,
                     excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID, "com.example.extra"]),
                     allowed_bundles: s(&["com.example.helper"]),
                 }
+            );
+            assert_eq!(
+                parse_args(&s(&["grant-focus"])).unwrap(),
+                Command::GrantFocus { direct_ui: false }
+            );
+        }
+
+        #[test]
+        fn parses_focus_json_active_and_inactive() {
+            use crate::bridge::FocusParseResult;
+
+            let cfg = r#"{
+                "header": {"version": 3},
+                "data": [{
+                    "modeConfigurations": {
+                        "com.apple.donotdisturb.mode.default": {
+                            "mode": {
+                                "modeIdentifier": "com.apple.donotdisturb.mode.default",
+                                "name": "Do Not Disturb",
+                                "symbolImageName": "moon.fill"
+                            }
+                        },
+                        "com.apple.sleep.sleep-mode": {
+                            "mode": {
+                                "modeIdentifier": "com.apple.sleep.sleep-mode",
+                                "name": "Sleep",
+                                "symbolImageName": "bed.double.fill"
+                            }
+                        }
+                    }
+                }]
+            }"#;
+
+            let active_dnd = r#"{
+                "header": {"version": 8},
+                "data": [{
+                    "storeAssertionRecords": [{
+                        "assertionDetails": {
+                            "assertionDetailsModeIdentifier": "com.apple.donotdisturb.mode.default"
+                        }
+                    }]
+                }]
+            }"#;
+            assert_eq!(
+                bridge::parse_focus_json_for_test(cfg, active_dnd),
+                FocusParseResult::Active {
+                    name: "Do Not Disturb".to_owned(),
+                    symbol: "moon.fill".to_owned(),
+                }
+            );
+
+            let wrapped_sleep = r#"{
+                "header": {"version": 8},
+                "data": [{
+                    "storeAssertionRecords": [{
+                        "assertion": {
+                            "assertionDetails": {
+                                "assertionDetailsModeIdentifier": "com.apple.sleep.sleep-mode"
+                            }
+                        }
+                    }]
+                }]
+            }"#;
+            assert_eq!(
+                bridge::parse_focus_json_for_test(cfg, wrapped_sleep),
+                FocusParseResult::Active {
+                    name: "Sleep".to_owned(),
+                    symbol: "bed.double.fill".to_owned(),
+                }
+            );
+
+            // Ended sessions only appear under storeInvalidationRecords and must report Inactive.
+            let inactive_only_invalidations = r#"{
+                "header": {"version": 8},
+                "data": [{
+                    "storeInvalidationRecords": [{
+                        "assertion": {
+                            "assertionDetails": {
+                                "assertionDetailsModeIdentifier": "com.apple.donotdisturb.mode.default"
+                            }
+                        }
+                    }]
+                }]
+            }"#;
+            assert_eq!(
+                bridge::parse_focus_json_for_test(cfg, inactive_only_invalidations),
+                FocusParseResult::Inactive
+            );
+
+            assert_eq!(
+                bridge::parse_focus_json_for_test("not json", active_dnd),
+                FocusParseResult::Unavailable
             );
         }
 
