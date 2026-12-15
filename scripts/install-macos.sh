@@ -87,6 +87,7 @@ resolve_release_tag() {
 
 SRC_BIN=""
 SRC_PLIST=""
+SRC_ICON=""
 
 fetch_prebuilt_release() {
   local tag archive base_url sums_file archive_file expected_sha actual_sha pkg_dir
@@ -126,6 +127,9 @@ fetch_prebuilt_release() {
 
   SRC_BIN="${pkg_dir}/bin/nolive"
   SRC_PLIST="${pkg_dir}/Info.plist"
+  if [ -f "${pkg_dir}/AppIcon.icns" ]; then
+    SRC_ICON="${pkg_dir}/AppIcon.icns"
+  fi
 }
 
 build_from_source() {
@@ -140,6 +144,9 @@ build_from_source() {
 
   SRC_BIN="${ROOT_DIR}/target/release/nolive"
   SRC_PLIST="${ROOT_DIR}/Info.plist"
+  if [ -f "${ROOT_DIR}/assets/AppIcon.icns" ]; then
+    SRC_ICON="${ROOT_DIR}/assets/AppIcon.icns"
+  fi
   if [ ! -x "$SRC_BIN" ]; then
     echo "error: built binary not found at ${SRC_BIN}" >&2
     exit 1
@@ -172,10 +179,13 @@ do_install() {
   STAGE_TMPDIR="$(/usr/bin/mktemp -d /tmp/nolive-stage.XXXXXX)"
   chmod 0700 "$STAGE_TMPDIR"
 
-  mkdir -p "${STAGE_TMPDIR}/NoLive.app/Contents/MacOS"
+  mkdir -p "${STAGE_TMPDIR}/NoLive.app/Contents/MacOS" "${STAGE_TMPDIR}/NoLive.app/Contents/Resources"
   cp "$SRC_PLIST" "${STAGE_TMPDIR}/NoLive.app/Contents/Info.plist"
   cp "$SRC_BIN" "${STAGE_TMPDIR}/NoLive.app/Contents/MacOS/nolive"
   chmod 0755 "${STAGE_TMPDIR}/NoLive.app/Contents/MacOS/nolive"
+  if [ -n "$SRC_ICON" ] && [ -f "$SRC_ICON" ]; then
+    cp "$SRC_ICON" "${STAGE_TMPDIR}/NoLive.app/Contents/Resources/AppIcon.icns"
+  fi
 
   local sign_id
   sign_id="$(resolve_sign_identity)"
@@ -198,6 +208,7 @@ do_install() {
   fi
   rm -rf "$APP_BUNDLE"
   /usr/bin/ditto "${STAGE_TMPDIR}/NoLive.app" "$APP_BUNDLE"
+  /usr/bin/touch "$APP_BUNDLE"
 
   link_cli
 

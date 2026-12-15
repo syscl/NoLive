@@ -140,7 +140,7 @@ jobs:
           stage="dist/${pkg}"
           mkdir -p "${stage}/bin"
           /usr/bin/install -m 0755 target/aarch64-apple-darwin/release/nolive "${stage}/bin/nolive"
-          /usr/bin/install -m 0644 Info.plist LICENSE NOTICE "${stage}/"
+          /usr/bin/install -m 0644 Info.plist LICENSE NOTICE assets/AppIcon.icns "${stage}/"
           /usr/bin/tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
 
       - name: Upload macOS artifact

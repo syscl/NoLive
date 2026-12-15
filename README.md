@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="NoLive App Icon" width="112">
+</p>
+
 # NoLive
 
 **Hide macOS 27.3+ Live Activities and the persistent fallback menu bar icon—natively, in Rust + Objective-C++.**
@@ -96,6 +100,13 @@ Inspecting `/System/Library/LaunchAgents/com.apple.MenuBarAgent.plist` (`MenuBar
 ### 3. Restoring Clock → Notification Center Clicks
 
 Holding an `MBAssessmentModeAssertion` sets `isInAssessmentMode` in `MenuBarAgent`, which causes macOS to ignore clicks on the menu bar clock (`com.apple.menuextra.clock`). When optionally granted Protection Override access (`nolive grant`), `NoLive` watches for clicks on the clock's AX frame, checks whether Notification Center (`com.apple.notificationcenterui` / `widget-editor-button`) is already open, briefly invalidates the assertion for 35 ms, posts a synthetic `CGEvent` click, and re-applies the assertion 45 ms later.
+
+### Known Limitations (macOS 27.3 `MenuBarAgent`)
+
+When hiding `AXVisualSupportAgent`'s fallback icon via `MBAssessmentModeAssertion`, `MenuBarAgent` only permits **9 hardcoded system items** (`battery`, `bluetooth`, `clock`, `displays`, `keyboard`, `volume`, `wifi`, `screenMirroring`, and Control Center) and suppresses other standalone Control Center extras and Live Activities—including **Focus / Do Not Disturb**, **Now Playing**, **Spotlight**, **AirDrop**, **Time Machine**, **VPN**, and **Weather**.
+
+- If you rely on those standalone icons (like **Do Not Disturb**), run `nolive install --live-only` to hide only the persistent Protection Override Live Activity pill while keeping all Control Center items and other Live Activities native.
+- Otherwise, Focus and Now Playing remain accessible inside **Control Center** (which stays visible), or via `--now-playing`.
 
 ---
 

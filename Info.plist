@@ -8,6 +8,8 @@
     <string>NoLive</string>
     <key>CFBundleExecutable</key>
     <string>nolive</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>io.nolive.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
