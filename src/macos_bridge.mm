@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -328,6 +329,59 @@ static NSSet<NSNumber *> *snapshot_popover_window_numbers() {
     return ids;
 }
 
+static NSArray<NSNumber *> *enumerate_audio_output_devices() {
+    AudioObjectPropertyAddress devicesAddr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 dataSize = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devicesAddr, 0, nullptr, &dataSize) != noErr ||
+        dataSize < sizeof(AudioDeviceID)) {
+        return @[];
+    }
+
+    UInt32 count = dataSize / sizeof(AudioDeviceID);
+    NSMutableData *buf = [NSMutableData dataWithLength:dataSize];
+    AudioDeviceID *devs = static_cast<AudioDeviceID *>(buf.mutableBytes);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devicesAddr, 0, nullptr, &dataSize, devs) != noErr) {
+        return @[];
+    }
+
+    AudioObjectPropertyAddress streamsAddr = {
+        kAudioDevicePropertyStreams,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    NSMutableArray<NSNumber *> *outDevices = [NSMutableArray array];
+    for (UInt32 i = 0; i < count; ++i) {
+        UInt32 streamSize = 0;
+        if (AudioObjectGetPropertyDataSize(devs[i], &streamsAddr, 0, nullptr, &streamSize) == noErr &&
+            streamSize > 0) {
+            [outDevices addObject:@(devs[i])];
+        }
+    }
+    return outDevices;
+}
+
+static BOOL is_any_audio_output_running() {
+    AudioObjectPropertyAddress runningAddr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    for (NSNumber *devNum in enumerate_audio_output_devices()) {
+        AudioDeviceID devID = static_cast<AudioDeviceID>(devNum.unsignedIntValue);
+        UInt32 running = 0;
+        UInt32 sz = sizeof(running);
+        if (AudioObjectGetPropertyData(devID, &runningAddr, 0, nullptr, &sz, &running) == noErr &&
+            running != 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static NSDictionary * _Nullable pick_closest_match(NSArray<NSDictionary *> *matches, CGPoint nearPoint) {
     if (matches.count == 0) return nil;
     NSDictionary *best = matches.firstObject;
@@ -505,6 +559,11 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, assign) CFAbsoluteTime nowPlayingLiftStart;
 @property (nonatomic, copy) NSSet<NSNumber *> *nowPlayingBaselineWindows;
 @property (nonatomic, strong, nullable) dispatch_source_t nowPlayingWatchTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t nowPlayingShowDebounceTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t nowPlayingHideDelayTimer;
+@property (nonatomic, copy) NSArray<NSNumber *> *watchedAudioDevices;
+@property (nonatomic, copy, nullable) AudioObjectPropertyListenerBlock audioSystemListenerBlock;
+@property (nonatomic, copy, nullable) AudioObjectPropertyListenerBlock audioDeviceListenerBlock;
 
 @property (nonatomic, strong) NSMutableArray<id> *workspaceObservers;
 @property (nonatomic, strong, nullable) id clockMonitor;
@@ -550,6 +609,7 @@ struct NoLiveDaemonConfig {
     }
     _systemItemsToKeep = [sysItems copy];
     _currentBundles = @[];
+    _watchedAudioDevices = @[];
     _workspaceObservers = [NSMutableArray array];
     _eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
     return self;
@@ -622,6 +682,9 @@ struct NoLiveDaemonConfig {
     self.replayingClockClick = NO;
     self.hasClickedClockFrame = NO;
     self.liftedForNowPlaying = NO;
+
+    [self cancelNowPlayingAudioTimers];
+    [self removeAudioOutputListeners];
 
     if (self.nowPlayingWatchTimer) {
         dispatch_source_cancel(self.nowPlayingWatchTimer);
@@ -1036,7 +1099,193 @@ struct NoLiveDaemonConfig {
         button.action = @selector(handleNowPlayingButtonAction:);
         [button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
     }
+    item.visible = is_any_audio_output_running();
     self.nowPlayingStatusItem = item;
+    [self installAudioOutputListeners];
+}
+
+- (void)cancelNowPlayingShowTimer {
+    if (self.nowPlayingShowDebounceTimer) {
+        dispatch_source_cancel(self.nowPlayingShowDebounceTimer);
+        self.nowPlayingShowDebounceTimer = nil;
+    }
+}
+
+- (void)cancelNowPlayingHideTimer {
+    if (self.nowPlayingHideDelayTimer) {
+        dispatch_source_cancel(self.nowPlayingHideDelayTimer);
+        self.nowPlayingHideDelayTimer = nil;
+    }
+}
+
+- (void)cancelNowPlayingAudioTimers {
+    [self cancelNowPlayingShowTimer];
+    [self cancelNowPlayingHideTimer];
+}
+
+- (void)installAudioOutputListeners {
+    if (self.audioSystemListenerBlock) return;
+    __weak NoLiveDaemonController *weakSelf = self;
+
+    self.audioDeviceListenerBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        (void)inNumberAddresses;
+        (void)inAddresses;
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.running) {
+            [strongSelf handleAudioOutputStateChanged];
+        }
+    };
+
+    self.audioSystemListenerBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        (void)inNumberAddresses;
+        (void)inAddresses;
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.running) {
+            [strongSelf refreshAudioDeviceListeners];
+            [strongSelf handleAudioOutputStateChanged];
+        }
+    };
+
+    AudioObjectPropertyAddress devicesAddr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectPropertyAddress defaultOutAddr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
+                                        &devicesAddr,
+                                        dispatch_get_main_queue(),
+                                        self.audioSystemListenerBlock);
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
+                                        &defaultOutAddr,
+                                        dispatch_get_main_queue(),
+                                        self.audioSystemListenerBlock);
+
+    [self refreshAudioDeviceListeners];
+}
+
+- (void)refreshAudioDeviceListeners {
+    if (!self.audioDeviceListenerBlock) return;
+    AudioObjectPropertyAddress runningAddr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeWildcard,
+        kAudioObjectPropertyElementMain,
+    };
+    for (NSNumber *oldDev in self.watchedAudioDevices) {
+        AudioObjectRemovePropertyListenerBlock(static_cast<AudioDeviceID>(oldDev.unsignedIntValue),
+                                               &runningAddr,
+                                               dispatch_get_main_queue(),
+                                               self.audioDeviceListenerBlock);
+    }
+
+    NSArray<NSNumber *> *currentDevices = enumerate_audio_output_devices();
+    for (NSNumber *dev in currentDevices) {
+        AudioObjectAddPropertyListenerBlock(static_cast<AudioDeviceID>(dev.unsignedIntValue),
+                                            &runningAddr,
+                                            dispatch_get_main_queue(),
+                                            self.audioDeviceListenerBlock);
+    }
+    self.watchedAudioDevices = currentDevices;
+}
+
+- (void)removeAudioOutputListeners {
+    if (self.audioDeviceListenerBlock) {
+        AudioObjectPropertyAddress runningAddr = {
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            kAudioObjectPropertyScopeWildcard,
+            kAudioObjectPropertyElementMain,
+        };
+        for (NSNumber *dev in self.watchedAudioDevices) {
+            AudioObjectRemovePropertyListenerBlock(static_cast<AudioDeviceID>(dev.unsignedIntValue),
+                                                   &runningAddr,
+                                                   dispatch_get_main_queue(),
+                                                   self.audioDeviceListenerBlock);
+        }
+        self.watchedAudioDevices = @[];
+        self.audioDeviceListenerBlock = nil;
+    }
+
+    if (self.audioSystemListenerBlock) {
+        AudioObjectPropertyAddress devicesAddr = {
+            kAudioHardwarePropertyDevices,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        AudioObjectPropertyAddress defaultOutAddr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject,
+                                               &devicesAddr,
+                                               dispatch_get_main_queue(),
+                                               self.audioSystemListenerBlock);
+        AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject,
+                                               &defaultOutAddr,
+                                               dispatch_get_main_queue(),
+                                               self.audioSystemListenerBlock);
+        self.audioSystemListenerBlock = nil;
+    }
+}
+
+- (void)handleAudioOutputStateChanged {
+    if (!self.running || !self.nowPlayingStatusItem) return;
+
+    BOOL running = is_any_audio_output_running();
+    __weak NoLiveDaemonController *weakSelf = self;
+
+    if (running) {
+        [self cancelNowPlayingHideTimer];
+        if (!self.nowPlayingStatusItem.visible && !self.nowPlayingShowDebounceTimer) {
+            // Brief 600ms debounce avoids flashing the icon on short system notification sounds.
+            dispatch_source_t timer =
+                dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(timer,
+                                      dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC),
+                                      DISPATCH_TIME_FOREVER,
+                                      50 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(timer, ^{
+                NoLiveDaemonController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf cancelNowPlayingShowTimer];
+                if (strongSelf.running && strongSelf.nowPlayingStatusItem &&
+                    is_any_audio_output_running()) {
+                    strongSelf.nowPlayingStatusItem.visible = YES;
+                    [strongSelf logInfo:@"audio output active; showing Now Playing icon"];
+                }
+            });
+            dispatch_resume(timer);
+            self.nowPlayingShowDebounceTimer = timer;
+        }
+    } else {
+        [self cancelNowPlayingShowTimer];
+        if (self.nowPlayingStatusItem.visible && !self.liftedForNowPlaying &&
+            !self.nowPlayingHideDelayTimer) {
+            // Linger 10s after pause/stop so users can still scrub or resume, then hide cleanly.
+            dispatch_source_t timer =
+                dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(timer,
+                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                                      DISPATCH_TIME_FOREVER,
+                                      500 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(timer, ^{
+                NoLiveDaemonController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf cancelNowPlayingHideTimer];
+                if (strongSelf.running && strongSelf.nowPlayingStatusItem &&
+                    !strongSelf.liftedForNowPlaying && !is_any_audio_output_running()) {
+                    strongSelf.nowPlayingStatusItem.visible = NO;
+                    [strongSelf logInfo:@"audio output idle; hiding Now Playing icon"];
+                }
+            });
+            dispatch_resume(timer);
+            self.nowPlayingHideDelayTimer = timer;
+        }
+    }
 }
 
 - (void)handleNowPlayingButtonAction:(id)sender {
@@ -1162,6 +1411,7 @@ struct NoLiveDaemonConfig {
     if (self.running && self.hideMenubar) {
         [self applyRestrictionForce:YES];
     }
+    [self handleAudioOutputStateChanged];
 }
 
 - (void)beginNowPlayingPassthroughNearPoint:(CGPoint)nearPoint {

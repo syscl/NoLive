@@ -4,6 +4,12 @@
 
 Self-contained, rootless, no SIP changes. No screen capture overlays.
 
+<p align="center">
+  <img src="assets/liveactivities_icons.png" alt="macOS 27.3 Protection Override Live Activity pill (left) and Now Playing pill (right)" width="320">
+  <br>
+  <sub>Hides the persistent Protection Override Live Activity pill (left) and its fallback menu bar icon—while optionally keeping Now Playing accessible via <code>--now-playing</code>.</sub>
+</p>
+
 ---
 
 ## Install
@@ -50,7 +56,7 @@ bash scripts/install-macos.sh uninstall
 
 Pass extra flags to `nolive daemon` or `nolive install`:
 
-- `--now-playing` — Show a native play icon (`play.circle`) that lifts the assertion on click to open Apple's native Now Playing scrubber popover and restores hiding once closed
+- `--now-playing` — Show a native play icon (`play.circle`) only while audio is playing (auto-hides when silent), opening Apple's native Now Playing scrubber popover on click
 - `--live-only` — Only auto-hide Live Activities (do not hide the fallback menu bar icon)
 - `--menubar-only` — Only hide the fallback menu bar icon (do not auto-hide new Live Activities)
 - `--exclude <BUNDLE_ID>` — Hide an additional app's menu bar icon (repeatable)
