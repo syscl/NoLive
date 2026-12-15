@@ -14,8 +14,8 @@ Self-contained, rootless, no SIP changes. No screen capture overlays.
   <sub>Hides the persistent Protection Override Live Activity pill (left) and its fallback menu bar icon—while keeping Focus / Do Not Disturb (<code>--focus</code>) and Now Playing (<code>--now-playing</code>) right where you expect them.</sub>
 </p>
 
-- **Native hiding, zero overlays:** Removes both the Protection Override Live Activity pill and its permanent fallback icon with clean menu bar reflow—no Screen Recording, no `sudo`, no SIP changes.
-- **Focus & Do Not Disturb stay visible (`--focus`):** Standard macOS 27 menu bar hiding quietly strips Focus / Do Not Disturb from the bar; NoLive brings your active Focus icon back automatically (and hides it when off) using single-folder read access to `~/Library/DoNotDisturb/DB`—no Full Disk Access required.
+- **Native hiding, zero overlays:** Removes both the Protection Override Live Activity pill and its permanent fallback icon with clean menu bar reflow. No Screen Recording, no `sudo`(rootless), no SIP changes.
+- **Focus & Do Not Disturb stay visible (`--focus`):** Standard macOS 27 menu bar hiding quietly strips Focus / Do Not Disturb from the bar; NoLive brings your active Focus icon back automatically (and hides it when off) using single-folder read access to `~/Library/DoNotDisturb/DB`, no Full Disk Access required.
 - **Audio-aware Now Playing (`--now-playing`):** Appears automatically via CoreAudio only while sound is playing and vanishes when silent.
 - **Tiny & self-contained:** Single ~450 KB Rust + Objective-C++ binary (zero Xcode), automatic suppression for newly launched apps, and Clock → Notification Center passthrough.
 
