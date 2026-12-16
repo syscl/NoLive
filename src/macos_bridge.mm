@@ -383,12 +383,54 @@ static BOOL request_controlcenter_access_via_ui() {
     return granted;
 }
 
-static NSString * _Nullable tracked_app_bundle_id_from_key(id keyObj) {
+/// Normalizes a Control Center allowlist target:
+/// - `file:///...` or `/...` -> standardized POSIX path (encoded as `.adhocBinary`)
+/// - bundle identifier       -> unchanged (encoded as `.bundle`)
+static NSString *normalize_tracked_target(NSString *target) {
+    if ([target hasPrefix:@"file://"]) {
+        NSURL *url = [NSURL URLWithString:target];
+        if (url.isFileURL && url.path.length > 0) {
+            return url.URLByStandardizingPath.path;
+        }
+    }
+    if ([target hasPrefix:@"/"]) {
+        return [NSURL fileURLWithPath:target isDirectory:NO].URLByStandardizingPath.path;
+    }
+    return target;
+}
+
+static NSDictionary *tracked_app_key_dict(NSString *normalizedTarget) {
+    if ([normalizedTarget hasPrefix:@"/"]) {
+        NSURL *url = [NSURL fileURLWithPath:normalizedTarget isDirectory:NO].URLByStandardizingPath;
+        return @{@"adhocBinary": @{@"_0": @{@"relative": url.absoluteString}}};
+    }
+    return @{@"bundle": @{@"_0": normalizedTarget}};
+}
+
+static NSString * _Nullable tracked_app_id_from_key(id keyObj) {
     if (![keyObj isKindOfClass:[NSDictionary class]]) return nil;
-    id bundleObj = ((NSDictionary *)keyObj)[@"bundle"];
-    if (![bundleObj isKindOfClass:[NSDictionary class]]) return nil;
-    id idObj = ((NSDictionary *)bundleObj)[@"_0"];
-    return [idObj isKindOfClass:[NSString class]] ? (NSString *)idObj : nil;
+    NSDictionary *dict = (NSDictionary *)keyObj;
+
+    id bundleObj = dict[@"bundle"];
+    if ([bundleObj isKindOfClass:[NSDictionary class]]) {
+        id idObj = ((NSDictionary *)bundleObj)[@"_0"];
+        return [idObj isKindOfClass:[NSString class]] ? (NSString *)idObj : nil;
+    }
+
+    id adhocObj = dict[@"adhocBinary"];
+    if ([adhocObj isKindOfClass:[NSDictionary class]]) {
+        id innerObj = ((NSDictionary *)adhocObj)[@"_0"];
+        if ([innerObj isKindOfClass:[NSDictionary class]]) {
+            id relObj = ((NSDictionary *)innerObj)[@"relative"];
+            if ([relObj isKindOfClass:[NSString class]]) {
+                NSURL *url = [NSURL URLWithString:(NSString *)relObj];
+                if (url.isFileURL && url.path.length > 0) {
+                    return url.URLByStandardizingPath.path;
+                }
+            }
+        }
+    }
+    return nil;
 }
 
 enum class TrackedAppsOp : int32_t {
@@ -397,10 +439,11 @@ enum class TrackedAppsOp : int32_t {
     Remove = 2,
 };
 
-/// Mutates Control Center's binary-plist `trackedApplications` payload for one or more bundle IDs.
+/// Mutates Control Center's binary-plist `trackedApplications` payload for one or more
+/// targets (bundle IDs or executable paths for `adhocBinary` entries).
 /// Preserves all other tracked applications and existing metadata fields on updated entries.
 static NSData * _Nullable tracked_apps_mutate_data(NSData * _Nullable inputData,
-                                                   NSArray<NSString *> *bundleIDs,
+                                                   NSArray<NSString *> *targets,
                                                    TrackedAppsOp op,
                                                    BOOL *outChanged) {
     if (outChanged) *outChanged = NO;
@@ -421,13 +464,14 @@ static NSData * _Nullable tracked_apps_mutate_data(NSData * _Nullable inputData,
     }
 
     BOOL changed = NO;
-    for (NSString *bundleID in bundleIDs) {
-        if (bundleID.length == 0) continue;
+    for (NSString *rawTarget in targets) {
+        if (rawTarget.length == 0) continue;
+        NSString *target = normalize_tracked_target(rawTarget);
 
         NSInteger existingIdx = NSNotFound;
         for (NSUInteger i = 0; i + 1 < arr.count; i += 2) {
-            NSString *existingID = tracked_app_bundle_id_from_key(arr[i]);
-            if (existingID && [existingID isEqualToString:bundleID]) {
+            NSString *existingID = tracked_app_id_from_key(arr[i]);
+            if (existingID && [existingID isEqualToString:target]) {
                 existingIdx = static_cast<NSInteger>(i);
                 break;
             }
@@ -457,7 +501,7 @@ static NSData * _Nullable tracked_apps_mutate_data(NSData * _Nullable inputData,
                 arr[static_cast<NSUInteger>(existingIdx + 1)] = updated;
                 changed = YES;
             } else {
-                NSDictionary *keyDict = @{@"bundle": @{@"_0": bundleID}};
+                NSDictionary *keyDict = tracked_app_key_dict(target);
                 arr[static_cast<NSUInteger>(existingIdx + 1)] = @{
                     @"isAllowed": @(desiredAllowed),
                     @"location": keyDict,
@@ -466,7 +510,7 @@ static NSData * _Nullable tracked_apps_mutate_data(NSData * _Nullable inputData,
                 changed = YES;
             }
         } else {
-            NSDictionary *keyDict = @{@"bundle": @{@"_0": bundleID}};
+            NSDictionary *keyDict = tracked_app_key_dict(target);
             NSDictionary *valDict = @{
                 @"isAllowed": @(desiredAllowed),
                 @"location": keyDict,
@@ -527,7 +571,7 @@ static void set_ax_visual_support_visible_cc_pref(BOOL deleteKey) {
         kCFPreferencesCurrentHost);
 }
 
-static int32_t query_tracked_app_disallowed(NSString *bundleID) {
+static int32_t query_tracked_app_disallowed(NSString *rawTarget) {
     if (!controlcenter_access_granted_silent()) return -1;
     NSData *raw = read_tracked_apps_pref_data();
     if (!raw || raw.length == 0) return 0;
@@ -537,10 +581,11 @@ static int32_t query_tracked_app_disallowed(NSString *bundleID) {
                       format:nil
                        error:nil];
     if (![parsed isKindOfClass:[NSArray class]]) return -1;
+    NSString *target = normalize_tracked_target(rawTarget);
     NSArray *arr = (NSArray *)parsed;
     for (NSUInteger i = 0; i + 1 < arr.count; i += 2) {
-        NSString *existingID = tracked_app_bundle_id_from_key(arr[i]);
-        if (existingID && [existingID isEqualToString:bundleID]) {
+        NSString *existingID = tracked_app_id_from_key(arr[i]);
+        if (existingID && [existingID isEqualToString:target]) {
             id valObj = arr[i + 1];
             if ([valObj isKindOfClass:[NSDictionary class]]) {
                 id allowedObj = ((NSDictionary *)valObj)[@"isAllowed"];
@@ -708,7 +753,7 @@ struct NoLiveDaemonConfig {
     for (size_t i = 0; i < cfg->excluded_bundles_len; ++i) {
         if (cfg->excluded_bundles[i]) {
             NSString *s = [NSString stringWithUTF8String:cfg->excluded_bundles[i]];
-            if (s.length > 0) [excluded addObject:s];
+            if (s.length > 0) [excluded addObject:normalize_tracked_target(s)];
         }
     }
     _excludedBundles = [excluded copy];
@@ -1310,8 +1355,10 @@ struct NoLiveDaemonConfig {
             } else if ([note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
                 NSRunningApplication *launched = note.userInfo[NSWorkspaceApplicationKey];
                 NSString *bid = launched.bundleIdentifier;
+                NSString *exePath = launched.executableURL.URLByStandardizingPath.path;
                 if ([bid isEqualToString:@"com.apple.MenuBarAgent"] ||
-                    (bid && [strongSelf.excludedBundles containsObject:bid])) {
+                    (bid && [strongSelf.excludedBundles containsObject:bid]) ||
+                    (exePath && [strongSelf.excludedBundles containsObject:exePath])) {
                     [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"appLaunch" allowLiveFlip:YES];
                 }
                 [strongSelf scheduleDebouncedLiveSweep:@"appLaunch"];

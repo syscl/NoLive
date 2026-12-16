@@ -76,7 +76,7 @@ bash scripts/install-macos.sh uninstall
 
 Pass extra flags to `nolive install` or `nolive daemon`:
 
-- `--exclude <BUNDLE_ID>` — Hide an additional app's menu bar icon via Control Center's allowlist (repeatable)
+- `--exclude <ID|PATH>` — Hide an additional menu bar icon via Control Center's allowlist by bundle ID (e.g. `com.example.app`) or executable path for ad-hoc binaries (e.g. `--exclude /usr/libexec/GamePolicyAgent` to hide the Game Mode rocket icon) (repeatable)
 - `--verbose` — Log daemon events to stderr
 
 </details>

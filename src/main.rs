@@ -75,7 +75,7 @@ COMMANDS:
     daemon [OPTIONS]          Run background agent in the foreground
 
 DAEMON OPTIONS:
-    --exclude <BUNDLE_ID>     Hide an additional menu bar bundle ID (repeatable)
+    --exclude <ID|PATH>       Hide an additional menu bar bundle ID or binary path (repeatable)
     --verbose                 Print daemon events to stderr
 
 EXAMPLES:
@@ -107,7 +107,9 @@ EXAMPLES:
                     i += 1;
                     let val = args
                         .get(i)
-                        .ok_or_else(|| "--exclude requires a bundle identifier".to_owned())?;
+                        .ok_or_else(|| {
+                            "--exclude requires a bundle identifier or executable path".to_owned()
+                        })?;
                     if !excluded_bundles.iter().any(|b| b == val) {
                         excluded_bundles.push(val.clone());
                     }
@@ -778,6 +780,105 @@ EXAMPLES:
                 )
                 .is_err()
             );
+        }
+
+        #[test]
+        fn mutates_tracked_applications_adhoc_binary_entries() {
+            use crate::bridge::TrackedAppsOp;
+
+            // Start with a bundle entry, then add an ad-hoc binary path (e.g. Game Mode).
+            let (base, _) = bridge::mutate_tracked_apps_for_test(
+                None,
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+
+            let (with_game_mode, changed1) = bridge::mutate_tracked_apps_for_test(
+                Some(&base),
+                "/usr/libexec/GamePolicyAgent",
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(changed1);
+            assert!(
+                with_game_mode
+                    .windows(b"adhocBinary".len())
+                    .any(|w| w == b"adhocBinary")
+            );
+            assert!(
+                with_game_mode
+                    .windows(b"file:///usr/libexec/GamePolicyAgent".len())
+                    .any(|w| w == b"file:///usr/libexec/GamePolicyAgent")
+            );
+
+            // Idempotent when referenced by file:// URL or non-standardized path.
+            let (_, changed_url) = bridge::mutate_tracked_apps_for_test(
+                Some(&with_game_mode),
+                "file:///usr/libexec/GamePolicyAgent",
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(!changed_url);
+
+            let (_, changed_dot) = bridge::mutate_tracked_apps_for_test(
+                Some(&with_game_mode),
+                "/usr/libexec/./GamePolicyAgent",
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(!changed_dot);
+
+            // Spaces are percent-encoded as file:// URLs and match back cleanly.
+            let (with_spaces, changed_spaces) = bridge::mutate_tracked_apps_for_test(
+                Some(&with_game_mode),
+                "/Applications/My App/helper",
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(changed_spaces);
+            assert!(
+                with_spaces
+                    .windows(b"file:///Applications/My%20App/helper".len())
+                    .any(|w| w == b"file:///Applications/My%20App/helper")
+            );
+            let (_, changed_spaces_again) = bridge::mutate_tracked_apps_for_test(
+                Some(&with_spaces),
+                "/Applications/My App/helper",
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(!changed_spaces_again);
+
+            // Flip to Allow and back to Disallow, then Remove cleanly while keeping bundle entry.
+            let (allowed, changed_allow) = bridge::mutate_tracked_apps_for_test(
+                Some(&with_game_mode),
+                "/usr/libexec/GamePolicyAgent",
+                TrackedAppsOp::Allow,
+            )
+            .unwrap();
+            assert!(changed_allow);
+
+            let (removed, changed_rm) = bridge::mutate_tracked_apps_for_test(
+                Some(&allowed),
+                "/usr/libexec/GamePolicyAgent",
+                TrackedAppsOp::Remove,
+            )
+            .unwrap();
+            assert!(changed_rm);
+            assert!(
+                !removed
+                    .windows(b"GamePolicyAgent".len())
+                    .any(|w| w == b"GamePolicyAgent")
+            );
+            // Bundle sibling entry is still present and disallowed.
+            let (_, bundle_unchanged) = bridge::mutate_tracked_apps_for_test(
+                Some(&removed),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(!bundle_unchanged);
         }
 
         #[test]
