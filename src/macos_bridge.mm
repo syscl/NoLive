@@ -668,9 +668,11 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, strong, nullable) dispatch_source_t allowlistDirVnodeSource;
 @property (nonatomic, strong, nullable) dispatch_source_t allowlistCheckTimer;
 @property (nonatomic, assign) BOOL allowlistFlipping;
+@property (nonatomic, assign) BOOL allowlistFlipPendingAfterCurrent;
 @property (nonatomic, assign) BOOL allowlistSelfWrite;
 @property (nonatomic, assign) BOOL loggedAllowlistDenied;
 @property (nonatomic, assign) uint64_t allowlistSessionID;
+@property (nonatomic, assign) uint64_t allowlistFlipScheduleGen;
 @property (nonatomic, assign) int allowlistRestartEscalations;
 @property (nonatomic, assign) double lastAllowlistRestartTime;
 @property (nonatomic, assign) double lastAllowlistFlipTime;
@@ -681,7 +683,9 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, assign) BOOL hasLastControlCenterStat;
 
 @property (nonatomic, strong) NSMutableArray<id> *workspaceObservers;
+@property (nonatomic, strong) NSMutableArray<id> *distributedObservers;
 @property (nonatomic, assign) int eventTapNotifyToken;
+@property (nonatomic, assign) int screenUnlockNotifyToken;
 @property (nonatomic, strong, nullable) dispatch_source_t liveSweepTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t sigintSource;
 @property (nonatomic, strong, nullable) dispatch_source_t sigtermSource;
@@ -706,7 +710,9 @@ struct NoLiveDaemonConfig {
     }
     _excludedBundles = [excluded copy];
     _workspaceObservers = [NSMutableArray array];
+    _distributedObservers = [NSMutableArray array];
     _eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
+    _screenUnlockNotifyToken = NOTIFY_TOKEN_INVALID;
     return self;
 }
 
@@ -778,12 +784,22 @@ struct NoLiveDaemonConfig {
         notify_cancel(self.eventTapNotifyToken);
         self.eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
     }
+    if (self.screenUnlockNotifyToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(self.screenUnlockNotifyToken);
+        self.screenUnlockNotifyToken = NOTIFY_TOKEN_INVALID;
+    }
 
     NSNotificationCenter *ws = [NSWorkspace sharedWorkspace].notificationCenter;
     for (id obs in self.workspaceObservers) {
         [ws removeObserver:obs];
     }
     [self.workspaceObservers removeAllObjects];
+
+    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    for (id obs in self.distributedObservers) {
+        [dnc removeObserver:obs];
+    }
+    [self.distributedObservers removeAllObjects];
     [self logInfo:@"daemon stopped cleanly."];
 }
 
@@ -934,7 +950,9 @@ struct NoLiveDaemonConfig {
 
 - (void)stopAllowlistMode {
     self.allowlistSessionID += 1;
+    self.allowlistFlipScheduleGen += 1;
     self.allowlistFlipping = NO;
+    self.allowlistFlipPendingAfterCurrent = NO;
     if (self.allowlistCheckTimer) {
         dispatch_source_cancel(self.allowlistCheckTimer);
         self.allowlistCheckTimer = nil;
@@ -1039,20 +1057,33 @@ struct NoLiveDaemonConfig {
 - (void)scheduleAllowlistCheckAfter:(double)seconds
                              reason:(NSString *)reason
                       allowLiveFlip:(BOOL)allowLiveFlip {
+    uint64_t scheduledGen = 0;
+    if (allowLiveFlip) {
+        self.allowlistFlipScheduleGen += 1;
+        scheduledGen = self.allowlistFlipScheduleGen;
+    }
     __weak NoLiveDaemonController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NoLiveDaemonController *strongSelf = weakSelf;
-        if (strongSelf && strongSelf.running) {
-            BOOL iconVisible = is_ax_visual_support_icon_visible();
-            [strongSelf ensureAllowlistAppliedWithReason:reason
-                                           allowLiveFlip:(allowLiveFlip || iconVisible)];
+        if (!strongSelf || !strongSelf.running) return;
+        if (allowLiveFlip && strongSelf.allowlistFlipScheduleGen != scheduledGen) {
+            return;
         }
+        BOOL iconVisible = is_ax_visual_support_icon_visible();
+        [strongSelf ensureAllowlistAppliedWithReason:reason
+                                       allowLiveFlip:(allowLiveFlip || iconVisible)];
     });
 }
 
 - (void)ensureAllowlistAppliedWithReason:(NSString *)reason allowLiveFlip:(BOOL)allowLiveFlip {
-    if (!self.running || !self.hideMenubar || self.allowlistFlipping) {
+    if (!self.running || !self.hideMenubar) {
+        return;
+    }
+    if (self.allowlistFlipping) {
+        if (allowLiveFlip) {
+            self.allowlistFlipPendingAfterCurrent = YES;
+        }
         return;
     }
 
@@ -1109,7 +1140,8 @@ struct NoLiveDaemonConfig {
     }
 
     double now = [[NSDate date] timeIntervalSinceReferenceDate];
-    if (now - self.lastAllowlistFlipTime < 8.0) {
+    double cooldown = allowLiveFlip ? 3.0 : 8.0;
+    if (now - self.lastAllowlistFlipTime < cooldown) {
         return;
     }
     [self performLiveAllowlistFlipForTargets:targets reason:reason];
@@ -1161,6 +1193,12 @@ struct NoLiveDaemonConfig {
         }
         strongSelf.allowlistFlipping = NO;
 
+        if (strongSelf.allowlistFlipPendingAfterCurrent) {
+            strongSelf.allowlistFlipPendingAfterCurrent = NO;
+            [strongSelf scheduleAllowlistCheckAfter:1.0 reason:@"pendingUnlock" allowLiveFlip:YES];
+            return;
+        }
+
         // If Protection Override happens to be granted, verify after 2.5s and only
         // escalate to a backoff-throttled MenuBarAgent restart if the icon persisted.
         if (AXIsProcessTrusted()) {
@@ -1186,13 +1224,25 @@ struct NoLiveDaemonConfig {
     });
 }
 
+- (void)handleSessionResumeWithReason:(NSString *)reason delay:(double)delay {
+    if (!self.running) return;
+    if (self.hideMenubar) {
+        [self scheduleAllowlistCheckAfter:delay reason:reason allowLiveFlip:YES];
+    }
+    if (self.autoHideLiveActivity) {
+        [self scheduleDebouncedLiveSweep:reason];
+    }
+}
+
 - (void)installWorkspaceObservers {
     NSNotificationCenter *ws = [NSWorkspace sharedWorkspace].notificationCenter;
     __weak NoLiveDaemonController *weakSelf = self;
 
     NSArray<NSNotificationName> *names = @[
         NSWorkspaceDidLaunchApplicationNotification,
-        NSWorkspaceDidWakeNotification
+        NSWorkspaceDidWakeNotification,
+        NSWorkspaceScreensDidWakeNotification,
+        NSWorkspaceSessionDidBecomeActiveNotification
     ];
 
     for (NSNotificationName name in names) {
@@ -1202,10 +1252,14 @@ struct NoLiveDaemonConfig {
                              usingBlock:^(NSNotification *note) {
             NoLiveDaemonController *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.running) return;
-            if (strongSelf.hideMenubar) {
-                if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
-                    [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"wake" allowLiveFlip:YES];
-                } else if ([note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
+            if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
+                [strongSelf handleSessionResumeWithReason:@"wake" delay:1.5];
+            } else if ([note.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
+                [strongSelf handleSessionResumeWithReason:@"screensWake" delay:1.2];
+            } else if ([note.name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification]) {
+                [strongSelf handleSessionResumeWithReason:@"sessionActive" delay:1.2];
+            } else if ([note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
+                if (strongSelf.hideMenubar) {
                     NSRunningApplication *launched = note.userInfo[NSWorkspaceApplicationKey];
                     NSString *bid = launched.bundleIdentifier;
                     if ([bid isEqualToString:@"com.apple.MenuBarAgent"] ||
@@ -1213,13 +1267,41 @@ struct NoLiveDaemonConfig {
                         [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"appLaunch" allowLiveFlip:YES];
                     }
                 }
-            }
-            if (strongSelf.autoHideLiveActivity &&
-                [note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
-                [strongSelf scheduleDebouncedLiveSweep:@"appLaunch"];
+                if (strongSelf.autoHideLiveActivity) {
+                    [strongSelf scheduleDebouncedLiveSweep:@"appLaunch"];
+                }
             }
         }];
         [self.workspaceObservers addObject:obs];
+    }
+
+    // Screen lock/unlock does not post NSWorkspaceDidWakeNotification; observe both
+    // the DistributedNotification and loginwindow's Darwin notification.
+    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    id unlockObs = [dnc addObserverForName:@"com.apple.screenIsUnlocked"
+                                    object:nil
+                                     queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification *note) {
+        (void)note;
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.running) {
+            [strongSelf handleSessionResumeWithReason:@"screenUnlocked" delay:1.0];
+        }
+    }];
+    [self.distributedObservers addObject:unlockObs];
+
+    int unlockToken = NOTIFY_TOKEN_INVALID;
+    if (notify_register_dispatch("com.apple.sessionagent.screenIsUnlocked",
+                                 &unlockToken,
+                                 dispatch_get_main_queue(),
+                                 ^(int t) {
+                                     (void)t;
+                                     NoLiveDaemonController *strongSelf = weakSelf;
+                                     if (strongSelf && strongSelf.running) {
+                                         [strongSelf handleSessionResumeWithReason:@"screenUnlocked" delay:1.0];
+                                     }
+                                 }) == NOTIFY_STATUS_OK) {
+        self.screenUnlockNotifyToken = unlockToken;
     }
 }
 
