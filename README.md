@@ -4,7 +4,7 @@
 
 # NoLive
 
-**Hide macOS 27.3+ Live Activities and the persistent fallback menu bar icon—natively, in Rust + Objective-C++.**
+**Hide macOS 27.3+ Live Activities and the persistent fallback menu bar icon natively in Rust + Objective-C++.**
 
 Self-contained, rootless, no SIP changes. No screen capture overlays.
 
