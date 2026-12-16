@@ -20,6 +20,10 @@ pub fn log_path() -> Result<PathBuf, String> {
     Ok(home_dir()?.join("Library/Logs/NoLive.log"))
 }
 
+pub fn cache_dir() -> Result<PathBuf, String> {
+    Ok(home_dir()?.join("Library/Caches/io.nolive.app"))
+}
+
 pub fn is_installed() -> bool {
     plist_path().map(|p| p.exists()).unwrap_or(false)
 }
@@ -28,10 +32,28 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+fn service_target() -> String {
+    format!("gui/{}/{AGENT_LABEL}", current_uid())
+}
+
 pub fn is_loaded() -> bool {
-    let target = format!("gui/{}/{AGENT_LABEL}", current_uid());
+    let target = service_target();
     Command::new("/bin/launchctl")
         .args(["print", &target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn kickstart_if_loaded() -> bool {
+    if !is_loaded() {
+        return false;
+    }
+    let target = service_target();
+    Command::new("/bin/launchctl")
+        .args(["kickstart", "-k", &target])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -121,7 +143,14 @@ pub fn install(exec_path: &Path, daemon_args: &[String]) -> Result<PathBuf, Stri
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{AGENT_LABEL}");
 
-    // Stop any previous instance cleanly before bootstrapping the updated plist.
+    // Ensure service is enabled (in case `nolive stop` previously disabled it)
+    // and stop any previous instance cleanly before bootstrapping the updated plist.
+    let _ = Command::new("/bin/launchctl")
+        .args(["enable", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &service])
         .stdout(Stdio::null())
@@ -143,15 +172,42 @@ pub fn install(exec_path: &Path, daemon_args: &[String]) -> Result<PathBuf, Stri
     Ok(plist)
 }
 
-pub fn uninstall() -> Result<Option<PathBuf>, String> {
-    let plist = plist_path()?;
-    let service = format!("gui/{}/{AGENT_LABEL}", current_uid());
+/// Stops and disables the LaunchAgent without removing its plist or restoring defaults.
+/// Returns `Ok(true)` if the daemon was running, `Ok(false)` if already stopped.
+pub fn stop() -> Result<bool, String> {
+    let was_running = is_loaded();
+    let service = service_target();
+
+    let _ = Command::new("/bin/launchctl")
+        .args(["disable", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &service])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+
+    Ok(was_running)
+}
+
+pub fn uninstall() -> Result<Option<PathBuf>, String> {
+    let plist = plist_path()?;
+    let service = service_target();
+
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    if let Ok(cache) = cache_dir()
+        && cache.exists()
+    {
+        let _ = fs::remove_dir_all(&cache);
+    }
 
     if plist.exists() {
         fs::remove_file(&plist)

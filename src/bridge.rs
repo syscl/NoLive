@@ -1,11 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 
 pub const DEFAULT_EXCLUDED_BUNDLE_ID: &str = "com.apple.accessibility.AXVisualSupportAgent";
-
-static MR_HELPER_DYLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libnolive_mr.dylib"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedClient {
@@ -18,12 +13,8 @@ pub struct DetectedClient {
 pub struct DaemonConfig {
     pub hide_menubar: bool,
     pub auto_hide_live_activity: bool,
-    pub clock_passthrough: bool,
-    pub now_playing_proxy: bool,
-    pub focus_proxy: bool,
     pub verbose: bool,
     pub excluded_bundles: Vec<String>,
-    pub allowed_bundles: Vec<String>,
 }
 
 impl Default for DaemonConfig {
@@ -31,12 +22,8 @@ impl Default for DaemonConfig {
         Self {
             hide_menubar: true,
             auto_hide_live_activity: true,
-            clock_passthrough: true,
-            now_playing_proxy: false,
-            focus_proxy: false,
             verbose: false,
             excluded_bundles: vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()],
-            allowed_bundles: Vec::new(),
         }
     }
 }
@@ -45,36 +32,29 @@ impl Default for DaemonConfig {
 struct RawDaemonConfig {
     hide_menubar: bool,
     auto_hide_live_activity: bool,
-    clock_passthrough: bool,
-    now_playing_proxy: bool,
-    focus_proxy: bool,
     verbose: bool,
-    mr_helper_dylib_path: *const c_char,
     excluded_bundles: *const *const c_char,
     excluded_bundles_len: usize,
-    allowed_bundles: *const *const c_char,
-    allowed_bundles_len: usize,
 }
 
 type ClientCallback = extern "C" fn(*const c_char, *const c_char, bool, *mut c_void);
 
 unsafe extern "C" {
     fn nolive_live_activity_api_available() -> bool;
-    fn nolive_menubar_api_available() -> bool;
-    fn nolive_is_ax_trusted() -> bool;
-    fn nolive_request_ax_access() -> bool;
-    fn nolive_focus_db_readable() -> bool;
-    fn nolive_request_focus_db_access() -> bool;
+    fn nolive_controlcenter_access_granted() -> bool;
+    fn nolive_request_controlcenter_access() -> bool;
+    fn nolive_allowlist_is_disallowed(bundle_id: *const c_char) -> i32;
+    fn nolive_allowlist_restore(bundle_id: *const c_char) -> bool;
     #[cfg(test)]
-    fn nolive_parse_focus_json_for_test(
-        config_json: *const c_char,
-        config_len: usize,
-        assertions_json: *const c_char,
-        assertions_len: usize,
-        name_buf: *mut c_char,
-        name_cap: usize,
-        symbol_buf: *mut c_char,
-        symbol_cap: usize,
+    fn nolive_tracked_apps_mutate_for_test(
+        input: *const u8,
+        input_len: usize,
+        bundle_id: *const c_char,
+        op: i32,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+        out_changed: *mut bool,
     ) -> i32;
     fn nolive_macos_version(buf: *mut c_char, cap: usize);
     fn nolive_bundle_identifier(buf: *mut c_char, cap: usize);
@@ -88,66 +68,71 @@ pub fn live_activity_api_available() -> bool {
     unsafe { nolive_live_activity_api_available() }
 }
 
-pub fn menubar_api_available() -> bool {
-    unsafe { nolive_menubar_api_available() }
+pub fn is_controlcenter_access_granted() -> bool {
+    unsafe { nolive_controlcenter_access_granted() }
 }
 
-pub fn is_ax_trusted() -> bool {
-    unsafe { nolive_is_ax_trusted() }
+pub fn request_controlcenter_access() -> bool {
+    unsafe { nolive_request_controlcenter_access() }
 }
 
-pub fn request_ax_access() -> bool {
-    unsafe { nolive_request_ax_access() }
+/// Returns `Some(true)` if disallowed in Control Center's trackedApplications,
+/// `Some(false)` if allowed or absent, or `None` if inaccessible.
+pub fn is_allowlist_disallowed(bundle_id: &str) -> Option<bool> {
+    let c_id = CString::new(bundle_id).ok()?;
+    match unsafe { nolive_allowlist_is_disallowed(c_id.as_ptr()) } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
 }
 
-pub fn is_focus_db_readable() -> bool {
-    unsafe { nolive_focus_db_readable() }
-}
-
-pub fn request_focus_db_access() -> bool {
-    unsafe { nolive_request_focus_db_access() }
+pub fn restore_allowlist_entry(bundle_id: &str) -> bool {
+    let Ok(c_id) = CString::new(bundle_id) else {
+        return false;
+    };
+    unsafe { nolive_allowlist_restore(c_id.as_ptr()) }
 }
 
 #[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-pub enum FocusParseResult {
-    Unavailable,
-    Inactive,
-    Active { name: String, symbol: String },
+#[derive(Debug, Clone, Copy)]
+pub enum TrackedAppsOp {
+    Disallow = 0,
+    Allow = 1,
+    Remove = 2,
 }
 
 #[cfg(test)]
-pub fn parse_focus_json_for_test(config_json: &str, assertions_json: &str) -> FocusParseResult {
-    let mut name_buf = [0u8; 256];
-    let mut sym_buf = [0u8; 256];
-    let code = unsafe {
-        nolive_parse_focus_json_for_test(
-            config_json.as_ptr().cast::<c_char>(),
-            config_json.len(),
-            assertions_json.as_ptr().cast::<c_char>(),
-            assertions_json.len(),
-            name_buf.as_mut_ptr().cast::<c_char>(),
-            name_buf.len(),
-            sym_buf.as_mut_ptr().cast::<c_char>(),
-            sym_buf.len(),
+pub fn mutate_tracked_apps_for_test(
+    input: Option<&[u8]>,
+    bundle_id: &str,
+    op: TrackedAppsOp,
+) -> Result<(Vec<u8>, bool), i32> {
+    let c_id = CString::new(bundle_id).unwrap();
+    let (in_ptr, in_len) = match input {
+        Some(b) => (b.as_ptr(), b.len()),
+        None => (std::ptr::null(), 0),
+    };
+    let mut out = vec![0u8; 64 * 1024];
+    let mut out_len: usize = 0;
+    let mut changed = false;
+    let rc = unsafe {
+        nolive_tracked_apps_mutate_for_test(
+            in_ptr,
+            in_len,
+            c_id.as_ptr(),
+            op as i32,
+            out.as_mut_ptr(),
+            out.len(),
+            &raw mut out_len,
+            &raw mut changed,
         )
     };
-    match code {
-        1 => FocusParseResult::Inactive,
-        2 => {
-            let name = unsafe {
-                CStr::from_ptr(name_buf.as_ptr().cast::<c_char>())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let symbol = unsafe {
-                CStr::from_ptr(sym_buf.as_ptr().cast::<c_char>())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            FocusParseResult::Active { name, symbol }
-        }
-        _ => FocusParseResult::Unavailable,
+    if rc == 0 {
+        out.truncate(out_len);
+        Ok((out, changed))
+    } else {
+        Err(rc)
     }
 }
 
@@ -214,25 +199,6 @@ pub fn enumerate_clients() -> Vec<DetectedClient> {
     out
 }
 
-fn ensure_mr_helper_dylib() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let dir = home.join("Library/Caches/io.nolive.app");
-    fs::create_dir_all(&dir).ok()?;
-    let target = dir.join("libnolive_mr.dylib");
-
-    if let Ok(existing) = fs::read(&target)
-        && existing == MR_HELPER_DYLIB
-    {
-        return Some(target);
-    }
-
-    let tmp = dir.join(format!("libnolive_mr.{}.tmp", std::process::id()));
-    fs::write(&tmp, MR_HELPER_DYLIB).ok()?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-    fs::rename(&tmp, &target).ok()?;
-    Some(target)
-}
-
 pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
     let excluded_c: Vec<CString> = cfg
         .excluded_bundles
@@ -241,33 +207,12 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
         .collect();
     let excluded_ptrs: Vec<*const c_char> = excluded_c.iter().map(|s| s.as_ptr()).collect();
 
-    let allowed_c: Vec<CString> = cfg
-        .allowed_bundles
-        .iter()
-        .filter_map(|s| CString::new(s.as_str()).ok())
-        .collect();
-    let allowed_ptrs: Vec<*const c_char> = allowed_c.iter().map(|s| s.as_ptr()).collect();
-
-    let mr_dylib_c = if cfg.now_playing_proxy {
-        ensure_mr_helper_dylib().and_then(|p| CString::new(p.to_string_lossy().as_bytes()).ok())
-    } else {
-        None
-    };
-
     let raw = RawDaemonConfig {
         hide_menubar: cfg.hide_menubar,
         auto_hide_live_activity: cfg.auto_hide_live_activity,
-        clock_passthrough: cfg.clock_passthrough,
-        now_playing_proxy: cfg.now_playing_proxy,
-        focus_proxy: cfg.focus_proxy,
         verbose: cfg.verbose,
-        mr_helper_dylib_path: mr_dylib_c
-            .as_ref()
-            .map_or(std::ptr::null(), |s| s.as_ptr()),
         excluded_bundles: excluded_ptrs.as_ptr(),
         excluded_bundles_len: excluded_ptrs.len(),
-        allowed_bundles: allowed_ptrs.as_ptr(),
-        allowed_bundles_len: allowed_ptrs.len(),
     };
 
     unsafe { nolive_daemon_run(&raw) }

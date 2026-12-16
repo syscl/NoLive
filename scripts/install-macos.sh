@@ -239,9 +239,7 @@ do_install() {
   echo ""
   "$APP_BIN" status
   echo ""
-  echo "Done! To let clicking the menu bar clock open Notification Center:"
-  echo "  1. Run \`nolive grant\` (opens System Settings -> Privacy & Security -> System & App Protection Override)."
-  echo "  2. Click '+' at the bottom-left and add ${APP_BUNDLE} (re-add if upgrading an ad-hoc build)."
+  echo "Done! Run \`nolive grant\` and click Allow on macOS's App Data prompt (no Full Disk Access required)."
 }
 
 do_uninstall() {
@@ -267,6 +265,7 @@ do_uninstall() {
       esac
     fi
   done
+  rm -rf "${HOME}/Library/Caches/io.nolive.app" "${HOME}/Library/Logs/NoLive.log"
   echo "NoLive uninstalled."
 }
 
