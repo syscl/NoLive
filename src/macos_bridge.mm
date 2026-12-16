@@ -984,10 +984,10 @@ struct NoLiveDaemonConfig {
 - (void)startAllowlistMode {
     self.controlCenterScopedURL = activate_stored_controlcenter_bookmark();
     [self installAllowlistWatchers];
-    // Write isAllowed=false immediately, then perform the live true->false flip
-    // 2s later once any startup Live Activity opt-out has settled.
+    // Write isAllowed=false immediately, then trigger the fast 300ms live flip
+    // 0.6s later so cold restarts/logins clear the fallback icon quickly.
     [self ensureAllowlistAppliedWithReason:@"startup" allowLiveFlip:NO];
-    [self scheduleAllowlistCheckAfter:2.0 reason:@"startup" allowLiveFlip:YES];
+    [self scheduleAllowlistCheckAfter:0.6 reason:@"startup" allowLiveFlip:YES];
 }
 
 - (void)stopAllowlistMode {
@@ -1125,6 +1125,9 @@ struct NoLiveDaemonConfig {
         if (allowLiveFlip && strongSelf.allowlistFlipScheduleGen != scheduledGen) {
             return;
         }
+        if (is_screen_currently_locked()) {
+            return;
+        }
         BOOL iconVisible = is_ax_visual_support_icon_visible();
         [strongSelf ensureAllowlistAppliedWithReason:reason
                                        allowLiveFlip:(allowLiveFlip || iconVisible)];
@@ -1132,7 +1135,16 @@ struct NoLiveDaemonConfig {
 }
 
 - (void)armAllowlistForUnlockWithReason:(NSString *)reason {
-    if (!self.running || self.allowlistFlipping || self.allowlistArmedForUnlock) {
+    if (!self.running) return;
+
+    // Cancel any pending unlock/flip timers or mid-flight flip from a prior rapid unlock
+    // so nothing can disarm or write isAllowed=false while the screen is locked.
+    self.allowlistFlipScheduleGen += 1;
+    self.allowlistSessionID += 1;
+    self.allowlistFlipping = NO;
+    self.allowlistFlipPendingAfterCurrent = NO;
+
+    if (self.allowlistArmedForUnlock) {
         return;
     }
     if (!controlcenter_access_granted_silent()) return;
@@ -1154,7 +1166,7 @@ struct NoLiveDaemonConfig {
 
     if (ok) {
         self.allowlistArmedForUnlock = YES;
-        [self logInfo:[NSString stringWithFormat:@"pre-armed allowlist (isAllowed=true) for fast unlock [%@]", reason]];
+        [self logInfo:[NSString stringWithFormat:@"pre-armed allowlist (isAllowed=true) for fast transition [%@]", reason]];
     }
 }
 
@@ -1162,6 +1174,17 @@ struct NoLiveDaemonConfig {
     if (!self.running) {
         return;
     }
+
+    // Never disarm a pre-armed lock state or write isAllowed=false while the screen
+    // is locked (e.g. from lock-screen eventTapAdded/appLaunch/vnode events).
+    BOOL isUnlockEvent = [reason isEqualToString:@"screenUnlocked"];
+    if (is_screen_currently_locked()) {
+        return;
+    }
+    if (self.allowlistArmedForUnlock && !isUnlockEvent) {
+        return;
+    }
+
     if (self.allowlistFlipping) {
         if (allowLiveFlip) {
             self.allowlistFlipPendingAfterCurrent = YES;
@@ -1212,7 +1235,7 @@ struct NoLiveDaemonConfig {
         [self logInfo:[NSString stringWithFormat:@"updated Control Center allowlist (%lu bundle(s) disallowed) [%@]",
                        (unsigned long)targets.count, reason]];
 
-        // If we pre-armed isAllowed=true on screen lock, writing isAllowed=false
+        // If we pre-armed isAllowed=true (on lock or startup), writing isAllowed=false
         // right now IS the live true->false transition—no extra dwell needed!
         if (wasPreArmed) {
             self.lastAllowlistFlipTime = [[NSDate date] timeIntervalSinceReferenceDate];
@@ -1231,10 +1254,14 @@ struct NoLiveDaemonConfig {
         return;
     }
 
-    double now = [[NSDate date] timeIntervalSinceReferenceDate];
-    double cooldown = allowLiveFlip ? 2.0 : 8.0;
-    if (now - self.lastAllowlistFlipTime < cooldown) {
-        return;
+    // Explicit screenUnlocked events are already coalesced by allowlistFlipScheduleGen,
+    // so never skip a genuine rapid lock->unlock->lock->unlock cycle via cooldown.
+    if (![reason isEqualToString:@"screenUnlocked"]) {
+        double now = [[NSDate date] timeIntervalSinceReferenceDate];
+        double cooldown = allowLiveFlip ? 2.0 : 8.0;
+        if (now - self.lastAllowlistFlipTime < cooldown) {
+            return;
+        }
     }
     [self performLiveAllowlistFlipForTargets:targets reason:reason];
 }
