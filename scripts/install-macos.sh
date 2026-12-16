@@ -169,7 +169,24 @@ link_cli() {
   echo "==> Linked CLI: ${target_dir}/nolive -> ${APP_BIN}"
 }
 
+check_macos_version() {
+  if [ "${NOLIVE_SKIP_OS_CHECK:-0}" = "1" ]; then
+    return 0
+  fi
+  local ver
+  ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "0.0")"
+  if ! /usr/bin/awk -v v="$ver" 'BEGIN {
+    split(v, a, ".");
+    maj = a[1] + 0; min = a[2] + 0;
+    exit (maj > 27 || (maj == 27 && min >= 3)) ? 0 : 1;
+  }'; then
+    echo "error: NoLive requires macOS 27.3 or later (detected macOS ${ver})" >&2
+    exit 1
+  fi
+}
+
 do_install() {
+  check_macos_version
   if [ "${NOLIVE_FROM_SOURCE:-0}" = "1" ] || { [ -f "${ROOT_DIR}/Cargo.toml" ] && [ -z "$RELEASE_TAG" ]; }; then
     build_from_source
   else

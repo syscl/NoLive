@@ -24,6 +24,18 @@ if [ "$ARCH" != "arm64" ]; then
   exit 1
 fi
 
+if [ "${NOLIVE_SKIP_OS_CHECK:-0}" != "1" ]; then
+  MACOS_VER="$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "0.0")"
+  if ! /usr/bin/awk -v v="$MACOS_VER" 'BEGIN {
+    split(v, a, ".");
+    maj = a[1] + 0; min = a[2] + 0;
+    exit (maj > 27 || (maj == 27 && min >= 3)) ? 0 : 1;
+  }'; then
+    echo "error: NoLive requires macOS 27.3 or later (detected macOS ${MACOS_VER})" >&2
+    exit 1
+  fi
+fi
+
 if [ -z "$RELEASE_TAG" ] || [ "$RELEASE_TAG" = "latest" ]; then
   EFFECTIVE_URL="$(/usr/bin/curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' \
     "https://github.com/${NOLIVE_REPO}/releases/latest")"

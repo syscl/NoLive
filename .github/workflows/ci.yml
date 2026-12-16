@@ -29,7 +29,7 @@ jobs:
 
       - name: Validate Info.plist XML
         run: |
-          python3 -c 'import pathlib, plistlib; d = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); assert d["CFBundleIdentifier"] == "io.nolive.app"'
+          python3 -c 'import pathlib, plistlib; d = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); assert d["CFBundleIdentifier"] == "io.nolive.app"; assert d["LSMinimumSystemVersion"] == "27.3"'
 
       - name: Install Rust toolchain (fmt + metadata)
         uses: dtolnay/rust-toolchain@stable
