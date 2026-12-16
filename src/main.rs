@@ -579,34 +579,77 @@ EXAMPLES:
                 }
             },
             Command::Uninstall => {
-                let restored = if bridge::is_controlcenter_access_granted()
-                    && bridge::is_allowlist_disallowed(DEFAULT_EXCLUDED_BUNDLE_ID) == Some(true)
-                {
-                    bridge::restore_allowlist_entry(DEFAULT_EXCLUDED_BUNDLE_ID)
-                } else {
-                    false
-                };
-                match launchagent::uninstall() {
-                    Ok(Some(plist)) => {
-                        println!("Stopped and removed LaunchAgent: {}", plist.display());
-                        if restored {
-                            println!("Restored Control Center menu bar allowlist default.");
-                        }
-                        0
-                    }
-                    Ok(None) => {
-                        if restored {
-                            println!("Restored Control Center menu bar allowlist default.");
-                        } else {
-                            println!("LaunchAgent was not installed.");
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        1
+                // Collect any custom `--exclude` bundle IDs from the LaunchAgent plist
+                // before removing it, then stop & wait for the daemon to exit FIRST so
+                // its VNODE watcher cannot race and re-apply the allowlist while restoring.
+                let mut bundles_to_restore = vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()];
+                for extra in launchagent::read_installed_excluded_bundles() {
+                    if !bundles_to_restore.iter().any(|b| b == &extra) {
+                        bundles_to_restore.push(extra);
                     }
                 }
+
+                let removed_plist = match launchagent::uninstall() {
+                    Ok(plist) => plist,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                if let Some(ref plist) = removed_plist {
+                    println!("Stopped and removed LaunchAgent: {}", plist.display());
+                }
+
+                // Restore Control Center menu bar allowlist entries.
+                let mut restored_allowlist = false;
+                if bridge::is_controlcenter_access_granted() {
+                    let disallowed: Vec<String> = bundles_to_restore
+                        .into_iter()
+                        .filter(|b| bridge::is_allowlist_disallowed(b) == Some(true))
+                        .collect();
+                    if !disallowed.is_empty() && bridge::restore_allowlist_entries(&disallowed) {
+                        restored_allowlist = true;
+                        println!(
+                            "Restored Control Center menu bar allowlist ({} bundle(s)).",
+                            disallowed.len()
+                        );
+                    }
+                } else if removed_plist.is_some() {
+                    println!(
+                        "Note: Control Center access not granted; skipped checking menu bar allowlist."
+                    );
+                }
+
+                // Restore hidden Protection Override Live Activities.
+                let mut restored_live = 0usize;
+                if bridge::live_activity_api_available() {
+                    let hidden_clients: Vec<_> = bridge::enumerate_clients()
+                        .into_iter()
+                        .filter(|c| c.is_hidden)
+                        .collect();
+                    if !hidden_clients.is_empty() {
+                        if bridge::is_universalaccess_writable() {
+                            for client in &hidden_clients {
+                                if bridge::set_live_activity_hidden(&client.id, false) {
+                                    restored_live += 1;
+                                }
+                            }
+                            if restored_live > 0 {
+                                println!("Restored {restored_live} hidden Live Activity client(s).");
+                            }
+                        } else {
+                            println!(
+                                "Note: Universal Access write not granted; {} hidden Live Activity client(s) can be re-enabled in System Settings → Privacy & Security → System & App Protection Override.",
+                                hidden_clients.len()
+                            );
+                        }
+                    }
+                }
+
+                if removed_plist.is_none() && !restored_allowlist && restored_live == 0 {
+                    println!("LaunchAgent was not installed.");
+                }
+                0
             }
             Command::VerifyHidden { client_id } => {
                 if bridge::is_live_activity_hidden(&client_id) {

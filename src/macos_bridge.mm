@@ -1529,26 +1529,32 @@ int32_t nolive_allowlist_is_disallowed(const char *bundle_id) {
     }
 }
 
-bool nolive_allowlist_restore(const char *bundle_id) {
-    if (!bundle_id || bundle_id[0] == '\0') return false;
+bool nolive_allowlist_restore(const char *const *bundle_ids, size_t bundle_ids_len) {
+    if (!bundle_ids || bundle_ids_len == 0) return false;
     @autoreleasepool {
         NSURL *scoped = activate_stored_controlcenter_bookmark();
         if (!controlcenter_access_granted_silent()) {
             if (scoped) [scoped stopAccessingSecurityScopedResource];
             return false;
         }
-        NSString *bid = [NSString stringWithUTF8String:bundle_id];
-        if (!bid) {
+        NSMutableArray<NSString *> *bids = [NSMutableArray arrayWithCapacity:bundle_ids_len];
+        for (size_t i = 0; i < bundle_ids_len; ++i) {
+            if (bundle_ids[i] && bundle_ids[i][0] != '\0') {
+                NSString *s = [NSString stringWithUTF8String:bundle_ids[i]];
+                if (s.length > 0) [bids addObject:s];
+            }
+        }
+        if (bids.count == 0) {
             if (scoped) [scoped stopAccessingSecurityScopedResource];
             return false;
         }
         NSData *existing = read_tracked_apps_pref_data();
         BOOL changed = NO;
-        NSData *updated = tracked_apps_mutate_data(existing, @[bid], TrackedAppsOp::Remove, &changed);
+        NSData *updated = tracked_apps_mutate_data(existing, bids, TrackedAppsOp::Remove, &changed);
         BOOL ok = NO;
         if (updated && changed) {
             ok = write_tracked_apps_pref_data(updated);
-            if ([bid isEqualToString:(__bridge NSString *)kAXVisualSupportBundleID]) {
+            if ([bids containsObject:(__bridge NSString *)kAXVisualSupportBundleID]) {
                 set_ax_visual_support_visible_cc_pref(YES);
             }
             if (ok) {

@@ -221,7 +221,9 @@ do_install() {
 
   mkdir -p "$(dirname "$APP_BUNDLE")"
   if [ -x "$APP_BIN" ]; then
-    "$APP_BIN" uninstall >/dev/null 2>&1 || true
+    # Stop the previous daemon without restoring/restarting MenuBarAgent during upgrades;
+    # fall back to `uninstall` for older builds that predate `nolive stop`.
+    "$APP_BIN" stop >/dev/null 2>&1 || "$APP_BIN" uninstall >/dev/null 2>&1 || true
   fi
   rm -rf "$APP_BUNDLE"
   /usr/bin/ditto "${STAGE_TMPDIR}/NoLive.app" "$APP_BUNDLE"

@@ -45,7 +45,7 @@ unsafe extern "C" {
     fn nolive_controlcenter_access_granted() -> bool;
     fn nolive_request_required_access() -> bool;
     fn nolive_allowlist_is_disallowed(bundle_id: *const c_char) -> i32;
-    fn nolive_allowlist_restore(bundle_id: *const c_char) -> bool;
+    fn nolive_allowlist_restore(bundle_ids: *const *const c_char, bundle_ids_len: usize) -> bool;
     #[cfg(test)]
     fn nolive_tracked_apps_mutate_for_test(
         input: *const u8,
@@ -92,11 +92,16 @@ pub fn is_allowlist_disallowed(bundle_id: &str) -> Option<bool> {
     }
 }
 
-pub fn restore_allowlist_entry(bundle_id: &str) -> bool {
-    let Ok(c_id) = CString::new(bundle_id) else {
+pub fn restore_allowlist_entries(bundle_ids: &[String]) -> bool {
+    let c_ids: Vec<CString> = bundle_ids
+        .iter()
+        .filter_map(|s| CString::new(s.as_str()).ok())
+        .collect();
+    if c_ids.is_empty() {
         return false;
-    };
-    unsafe { nolive_allowlist_restore(c_id.as_ptr()) }
+    }
+    let ptrs: Vec<*const c_char> = c_ids.iter().map(|s| s.as_ptr()).collect();
+    unsafe { nolive_allowlist_restore(ptrs.as_ptr(), ptrs.len()) }
 }
 
 #[cfg(test)]

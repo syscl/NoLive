@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 pub const AGENT_LABEL: &str = "io.nolive.agent";
 
@@ -74,6 +76,75 @@ pub fn xml_escape(input: &str) -> String {
         }
     }
     out
+}
+
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Extracts any `--exclude <BUNDLE_ID>` arguments recorded in a LaunchAgent plist.
+pub fn extract_excluded_bundles_from_plist(xml: &str) -> Vec<String> {
+    let Some(key_pos) = xml.find("<key>ProgramArguments</key>") else {
+        return Vec::new();
+    };
+    let after_key = &xml[key_pos..];
+    let Some(arr_start) = after_key.find("<array>") else {
+        return Vec::new();
+    };
+    let after_arr = &after_key[arr_start + "<array>".len()..];
+    let Some(arr_end) = after_arr.find("</array>") else {
+        return Vec::new();
+    };
+    let body = &after_arr[..arr_end];
+
+    let mut args = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<string>") {
+        let content = &rest[start + "<string>".len()..];
+        let Some(end) = content.find("</string>") else {
+            break;
+        };
+        args.push(xml_unescape(&content[..end]));
+        rest = &content[end + "</string>".len()..];
+    }
+
+    let mut excluded = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--exclude"
+            && let Some(bundle_id) = args.get(i + 1)
+        {
+            if !bundle_id.is_empty() && !excluded.iter().any(|b| b == bundle_id) {
+                excluded.push(bundle_id.clone());
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    excluded
+}
+
+pub fn read_installed_excluded_bundles() -> Vec<String> {
+    plist_path()
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|xml| extract_excluded_bundles_from_plist(&xml))
+        .unwrap_or_default()
+}
+
+fn wait_until_unloaded() {
+    for _ in 0..20 {
+        if !is_loaded() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn render_plist(exec_path: &Path, daemon_args: &[String], log_file: &Path) -> String {
@@ -190,6 +261,8 @@ pub fn stop() -> Result<bool, String> {
         .stderr(Stdio::null())
         .status();
 
+    wait_until_unloaded();
+
     Ok(was_running)
 }
 
@@ -202,6 +275,8 @@ pub fn uninstall() -> Result<Option<PathBuf>, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+
+    wait_until_unloaded();
 
     if let Ok(cache) = cache_dir()
         && cache.exists()
@@ -243,5 +318,33 @@ mod tests {
         assert!(plist.contains("<string>--exclude</string>"));
         assert!(plist.contains("<string>com.example.foo</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn extracts_excluded_bundles_from_rendered_plist() {
+        let plist = render_plist(
+            Path::new("/Applications/NoLive.app/Contents/MacOS/nolive"),
+            &[
+                "--exclude".to_owned(),
+                "com.example.foo".to_owned(),
+                "--verbose".to_owned(),
+                "--exclude".to_owned(),
+                "com.example.bar&baz".to_owned(),
+                "--exclude".to_owned(),
+                "com.example.foo".to_owned(),
+            ],
+            Path::new("/Users/test/Library/Logs/NoLive.log"),
+        );
+        assert_eq!(
+            extract_excluded_bundles_from_plist(&plist),
+            vec!["com.example.foo", "com.example.bar&baz"]
+        );
+
+        let plain = render_plist(
+            Path::new("/Applications/NoLive.app/Contents/MacOS/nolive"),
+            &[],
+            Path::new("/Users/test/Library/Logs/NoLive.log"),
+        );
+        assert!(extract_excluded_bundles_from_plist(&plain).is_empty());
     }
 }
