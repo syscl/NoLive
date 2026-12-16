@@ -82,7 +82,7 @@ COMMANDS:
 
 DAEMON OPTIONS:
     --focus                   Show active Focus Mode / Do Not Disturb icon (auto-hides when off)
-    --now-playing             Show a Now Playing play icon to open Apple's native music popover
+    --now-playing             Show a Now Playing icon with built-in scrubbable progress popover
     --live-only               Only auto-hide Live Activities (do not hide menu bar icon)
     --menubar-only            Only hide fallback menu bar icon (do not auto-hide new Live Activities)
     --exclude <BUNDLE_ID>     Hide an additional menu bar bundle ID (repeatable)

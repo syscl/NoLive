@@ -1,6 +1,11 @@
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 pub const DEFAULT_EXCLUDED_BUNDLE_ID: &str = "com.apple.accessibility.AXVisualSupportAgent";
+
+static MR_HELPER_DYLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libnolive_mr.dylib"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedClient {
@@ -44,6 +49,7 @@ struct RawDaemonConfig {
     now_playing_proxy: bool,
     focus_proxy: bool,
     verbose: bool,
+    mr_helper_dylib_path: *const c_char,
     excluded_bundles: *const *const c_char,
     excluded_bundles_len: usize,
     allowed_bundles: *const *const c_char,
@@ -208,6 +214,25 @@ pub fn enumerate_clients() -> Vec<DetectedClient> {
     out
 }
 
+fn ensure_mr_helper_dylib() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let dir = home.join("Library/Caches/io.nolive.app");
+    fs::create_dir_all(&dir).ok()?;
+    let target = dir.join("libnolive_mr.dylib");
+
+    if let Ok(existing) = fs::read(&target)
+        && existing == MR_HELPER_DYLIB
+    {
+        return Some(target);
+    }
+
+    let tmp = dir.join(format!("libnolive_mr.{}.tmp", std::process::id()));
+    fs::write(&tmp, MR_HELPER_DYLIB).ok()?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    fs::rename(&tmp, &target).ok()?;
+    Some(target)
+}
+
 pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
     let excluded_c: Vec<CString> = cfg
         .excluded_bundles
@@ -223,6 +248,12 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
         .collect();
     let allowed_ptrs: Vec<*const c_char> = allowed_c.iter().map(|s| s.as_ptr()).collect();
 
+    let mr_dylib_c = if cfg.now_playing_proxy {
+        ensure_mr_helper_dylib().and_then(|p| CString::new(p.to_string_lossy().as_bytes()).ok())
+    } else {
+        None
+    };
+
     let raw = RawDaemonConfig {
         hide_menubar: cfg.hide_menubar,
         auto_hide_live_activity: cfg.auto_hide_live_activity,
@@ -230,6 +261,9 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
         now_playing_proxy: cfg.now_playing_proxy,
         focus_proxy: cfg.focus_proxy,
         verbose: cfg.verbose,
+        mr_helper_dylib_path: mr_dylib_c
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr()),
         excluded_bundles: excluded_ptrs.as_ptr(),
         excluded_bundles_len: excluded_ptrs.len(),
         allowed_bundles: allowed_ptrs.as_ptr(),
