@@ -222,7 +222,9 @@ do_install() {
   echo ""
   "$APP_BIN" status
   echo ""
-  echo "Done! Optional: run \`nolive grant\` so clicking the menu bar clock still opens Notification Center."
+  echo "Done! To let clicking the menu bar clock open Notification Center:"
+  echo "  1. Run \`nolive grant\` (opens System Settings -> Privacy & Security -> System & App Protection Override)."
+  echo "  2. Click '+' at the bottom-left and add ${APP_BUNDLE} (re-add if upgrading an ad-hoc build)."
 }
 
 do_uninstall() {
