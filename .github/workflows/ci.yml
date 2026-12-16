@@ -26,6 +26,7 @@ jobs:
           /bin/sh -n scripts/install.sh
           /bin/bash -n scripts/install-macos.sh
           shellcheck -S error scripts/*.sh
+          ruby -c Casks/nolive.rb
 
       - name: Validate Info.plist XML
         run: |

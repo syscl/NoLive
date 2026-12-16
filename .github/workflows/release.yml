@@ -132,7 +132,7 @@ jobs:
           /usr/bin/grep -q "io.nolive.app" <<< "$plist"
           /usr/bin/grep -q "LSUIElement" <<< "$plist"
 
-      - name: Package macOS release archive
+      - name: Package macOS release archives (tar.gz + NoLive.app zip)
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
@@ -143,11 +143,23 @@ jobs:
           /usr/bin/install -m 0644 Info.plist LICENSE NOTICE assets/AppIcon.icns "${stage}/"
           /usr/bin/tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
 
+          app_stage="dist/app-stage"
+          app_bundle="${app_stage}/NoLive.app"
+          mkdir -p "${app_bundle}/Contents/MacOS" "${app_bundle}/Contents/Resources"
+          /usr/bin/install -m 0755 target/aarch64-apple-darwin/release/nolive "${app_bundle}/Contents/MacOS/nolive"
+          /usr/bin/install -m 0644 Info.plist "${app_bundle}/Contents/Info.plist"
+          /usr/bin/install -m 0644 assets/AppIcon.icns "${app_bundle}/Contents/Resources/AppIcon.icns"
+          /usr/bin/plutil -replace CFBundleShortVersionString -string "${TAG#v}" "${app_bundle}/Contents/Info.plist"
+          /usr/bin/codesign --force --deep --sign - "${app_bundle}"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${app_bundle}" "dist/NoLive-${TAG}-macos-arm64.zip"
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
-          path: dist/nolive-*-macos-arm64.tar.gz
+          path: |
+            dist/nolive-*-macos-arm64.tar.gz
+            dist/NoLive-*-macos-arm64.zip
           if-no-files-found: error
 
   publish:
@@ -182,7 +194,7 @@ jobs:
 
           (
             cd release-assets
-            sha256sum nolive-*.tar.gz install-macos.sh install.sh > SHA256SUMS
+            sha256sum nolive-*.tar.gz NoLive-*.zip install-macos.sh install.sh > SHA256SUMS
           )
           cat release-assets/SHA256SUMS
 
@@ -191,6 +203,7 @@ jobs:
         with:
           subject-path: |
             release-assets/nolive-*.tar.gz
+            release-assets/NoLive-*.zip
             release-assets/install-macos.sh
             release-assets/install.sh
 
@@ -207,3 +220,43 @@ jobs:
             flags+=(--latest)
           fi
           gh release create "${TAG}" release-assets/* "${flags[@]}"
+
+      - name: Update Homebrew tap (syscl/homebrew-tap)
+        if: needs.prepare.outputs.is_draft != 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          ver="${TAG#v}"
+          zip_name="NoLive-${TAG}-macos-arm64.zip"
+          zip_sha="$(awk -v f="${zip_name}" '$2 == f { print $1; exit }' release-assets/SHA256SUMS)"
+          if [ -z "${zip_sha}" ]; then
+            echo "error: SHA-256 for ${zip_name} not found in SHA256SUMS" >&2
+            exit 1
+          fi
+
+          tap_dir="$(mktemp -d)"
+          trap 'rm -rf "${tap_dir}"' EXIT
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/syscl/homebrew-tap.git" "${tap_dir}"
+          mkdir -p "${tap_dir}/Casks"
+          sed -e "s/^  version \".*\"/  version \"${ver}\"/" \
+              -e "s/^  sha256 .*/  sha256 \"${zip_sha}\"/" \
+              Casks/nolive.rb > "${tap_dir}/Casks/nolive.rb"
+          ruby -c "${tap_dir}/Casks/nolive.rb"
+
+          cd "${tap_dir}"
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            echo "Homebrew tap already up to date (${ver})."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/nolive.rb
+          git commit -m "nolive ${ver}"
+          git push origin HEAD
