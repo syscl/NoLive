@@ -265,7 +265,10 @@ static void walk_menubar_elements(AXUIElementRef element,
     }
 }
 
-static NSArray<NSDictionary *> *find_menubar_elements(NSString *exactID, NSString *prefixID) {
+static NSArray<NSDictionary *> *find_menubar_elements(NSString *exactID,
+                                                      NSString *prefixID,
+                                                      AXError * _Nullable outRootErr = nullptr) {
+    if (outRootErr) *outRootErr = kAXErrorSuccess;
     NSRunningApplication *agent = nil;
     for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
         if ([app.bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"]) {
@@ -279,6 +282,13 @@ static NSArray<NSDictionary *> *find_menubar_elements(NSString *exactID, NSStrin
     if (!appEl) return @[];
     AXUIElementSetMessagingTimeout(appEl, 0.3f);
 
+    if (outRootErr) {
+        CFTypeRef probe = nullptr;
+        AXError err = AXUIElementCopyAttributeValue(appEl, kAXChildrenAttribute, &probe);
+        if (probe) CFRelease(probe);
+        *outRootErr = err;
+    }
+
     NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     walk_menubar_elements(appEl, 0, exactID, prefixID, matches, seen);
@@ -286,8 +296,9 @@ static NSArray<NSDictionary *> *find_menubar_elements(NSString *exactID, NSStrin
     return matches;
 }
 
-static NSArray<NSValue *> *menu_bar_clock_frames() {
-    NSArray<NSDictionary *> *matches = find_menubar_elements(@"com.apple.menuextra.clock", nil);
+static NSArray<NSValue *> *menu_bar_clock_frames(AXError * _Nullable outRootErr) {
+    NSArray<NSDictionary *> *matches =
+        find_menubar_elements(@"com.apple.menuextra.clock", nil, outRootErr);
     NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:matches.count];
     for (NSDictionary *m in matches) {
         NSValue *val = m[@"frame"];
@@ -590,6 +601,247 @@ static NoLiveFocusSnapshot read_current_focus_snapshot() {
     return parse_focus_db_data(cfgData, assertData);
 }
 
+static NSString * _Nullable copy_ax_string_attr(AXUIElementRef element, CFStringRef attr) {
+    CFTypeRef val = nullptr;
+    if (AXUIElementCopyAttributeValue(element, attr, &val) == kAXErrorSuccess && val) {
+        id obj = CFBridgingRelease(val);
+        if ([obj isKindOfClass:[NSString class]]) {
+            return (NSString *)obj;
+        }
+    }
+    return nil;
+}
+
+static NSArray<NSString *> *copy_ax_action_names(AXUIElementRef element) {
+    CFArrayRef names = nullptr;
+    if (AXUIElementCopyActionNames(element, &names) == kAXErrorSuccess && names) {
+        id obj = CFBridgingRelease(names);
+        if ([obj isKindOfClass:[NSArray class]]) {
+            return (NSArray<NSString *> *)obj;
+        }
+    }
+    return @[];
+}
+
+static BOOL get_ax_element_frame(AXUIElementRef element, CGRect *outFrame) {
+    CFTypeRef posVal = nullptr;
+    CFTypeRef sizeVal = nullptr;
+    AXError posErr = AXUIElementCopyAttributeValue(element, kAXPositionAttribute, &posVal);
+    AXError sizeErr = AXUIElementCopyAttributeValue(element, kAXSizeAttribute, &sizeVal);
+    BOOL ok = NO;
+    if (posErr == kAXErrorSuccess && sizeErr == kAXErrorSuccess && posVal && sizeVal) {
+        CGPoint pt = CGPointZero;
+        CGSize sz = CGSizeZero;
+        if (CFGetTypeID(posVal) == AXValueGetTypeID() &&
+            CFGetTypeID(sizeVal) == AXValueGetTypeID() &&
+            AXValueGetValue(static_cast<AXValueRef>(posVal), kAXValueTypeCGPoint, &pt) &&
+            AXValueGetValue(static_cast<AXValueRef>(sizeVal), kAXValueTypeCGSize, &sz) &&
+            sz.width > 0 && sz.height > 0) {
+            if (outFrame) {
+                *outFrame = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+            }
+            ok = YES;
+        }
+    }
+    if (posVal) CFRelease(posVal);
+    if (sizeVal) CFRelease(sizeVal);
+    return ok;
+}
+
+static BOOL string_contains_ci(NSString * _Nullable haystack, NSString *needle) {
+    if (!haystack || haystack.length == 0) return NO;
+    return [haystack rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static void walk_now_playing_candidates(AXUIElementRef element,
+                                        int depth,
+                                        int *visitedBudget,
+                                        NSMutableArray<NSDictionary *> *matches,
+                                        NSMutableArray<NSString *> * _Nullable debugDump,
+                                        NSMutableSet<NSString *> *seen) {
+    if (!element || depth > 12 || !visitedBudget || *visitedBudget <= 0) return;
+    *visitedBudget -= 1;
+
+    NSString *role = copy_ax_string_attr(element, kAXRoleAttribute);
+    NSString *ident = copy_ax_string_attr(element, CFSTR("AXIdentifier"));
+    NSString *subrole = copy_ax_string_attr(element, kAXSubroleAttribute);
+    NSString *desc = copy_ax_string_attr(element, kAXDescriptionAttribute);
+    NSString *title = copy_ax_string_attr(element, kAXTitleAttribute);
+
+    CGRect rect = CGRectZero;
+    BOOL hasFrame = get_ax_element_frame(element, &rect);
+    BOOL inMenuBarBand = hasFrame && rect.origin.y <= 64.0 && rect.size.height <= 64.0;
+
+    if (debugDump && inMenuBarBand &&
+        (ident.length > 0 || subrole.length > 0 || desc.length > 0 || title.length > 0)) {
+        [debugDump addObject:[NSString stringWithFormat:
+                              @"d=%d role=%@ sub=%@ id=%@ desc=%@ title=%@ frame=(%.0f,%.0f %.0fx%.0f)",
+                              depth, role ?: @"", subrole ?: @"",
+                              ident ?: @"", desc ?: @"", title ?: @"",
+                              rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]];
+    }
+
+    BOOL isExcluded =
+        string_contains_ci(ident, @"io.nolive.") ||
+        string_contains_ci(ident, @"NoLive") ||
+        string_contains_ci(desc, @"NoLive") ||
+        string_contains_ci(title, @"NoLive") ||
+        string_contains_ci(ident, @"AXVisualSupport") ||
+        string_contains_ci(ident, @"DisplayInUse") ||
+        string_contains_ci(ident, @"com.apple.menuextra.clock") ||
+        string_contains_ci(ident, @"com.apple.menuextra.controlcenter") ||
+        string_contains_ci(ident, @"BentoBox") ||
+        string_contains_ci(desc, @"Protection Override") ||
+        string_contains_ci(desc, @"Accessibility") ||
+        string_contains_ci(desc, @"Control Center") ||
+        string_contains_ci(title, @"Protection Override");
+
+    if (!isExcluded && inMenuBarBand) {
+        NSArray<NSString *> *actions = copy_ax_action_names(element);
+        BOOL hasExpandAction = [actions containsObject:@"expandLiveActivity"];
+        BOOL isNowPlaying =
+            [ident isEqualToString:@"com.apple.menuextra.now-playing"] ||
+            [subrole isEqualToString:@"AXLiveActivity"] ||
+            hasExpandAction ||
+            (ident && [ident hasPrefix:@"live-activity-pill-"]) ||
+            string_contains_ci(ident, @"live-activity") ||
+            string_contains_ci(ident, @"liveActivity") ||
+            string_contains_ci(ident, @"now-playing") ||
+            string_contains_ci(ident, @"nowplaying") ||
+            string_contains_ci(ident, @"MediaRemote") ||
+            string_contains_ci(desc, @"Now Playing") ||
+            string_contains_ci(title, @"Now Playing");
+
+        if (isNowPlaying) {
+            NSString *key = [NSString stringWithFormat:@"%d_%d_%d",
+                             (int)rect.origin.x, (int)rect.origin.y, (int)rect.size.width];
+            if (![seen containsObject:key]) {
+                [seen addObject:key];
+                [matches addObject:@{
+                    @"element": (__bridge id)element,
+                    @"frame": [NSValue valueWithBytes:&rect objCType:@encode(CGRect)],
+                    @"identifier": ident ?: @"",
+                    @"subrole": subrole ?: @"",
+                    @"actions": actions,
+                }];
+            }
+            return;
+        }
+    }
+
+    auto visitAttr = ^(CFStringRef attr) {
+        CFTypeRef val = nullptr;
+        if (AXUIElementCopyAttributeValue(element, attr, &val) != kAXErrorSuccess || !val) return;
+        id obj = CFBridgingRelease(val);
+        if ([obj isKindOfClass:[NSArray class]]) {
+            for (id child in (NSArray *)obj) {
+                walk_now_playing_candidates((__bridge AXUIElementRef)child,
+                                            depth + 1,
+                                            visitedBudget,
+                                            matches,
+                                            debugDump,
+                                            seen);
+            }
+        } else if (CFGetTypeID((__bridge CFTypeRef)obj) == AXUIElementGetTypeID()) {
+            walk_now_playing_candidates((__bridge AXUIElementRef)obj,
+                                        depth + 1,
+                                        visitedBudget,
+                                        matches,
+                                        debugDump,
+                                        seen);
+        }
+    };
+
+    if (depth == 0) {
+        visitAttr(kAXChildrenAttribute);
+        visitAttr(kAXExtrasMenuBarAttribute);
+        visitAttr(kAXWindowsAttribute);
+    } else {
+        visitAttr(kAXChildrenAttribute);
+    }
+}
+
+static NSArray<NSDictionary *> *find_now_playing_live_activity_candidates(
+    NSMutableArray<NSString *> * _Nullable debugDump) {
+    NSRunningApplication *agent = nil;
+    for (NSRunningApplication *running in [NSWorkspace sharedWorkspace].runningApplications) {
+        if ([running.bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"]) {
+            agent = running;
+            break;
+        }
+    }
+    if (!agent) return @[];
+
+    AXUIElementRef appEl = AXUIElementCreateApplication(agent.processIdentifier);
+    if (!appEl) return @[];
+    AXUIElementSetMessagingTimeout(appEl, 0.3f);
+
+    NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    int budget = 600;
+    walk_now_playing_candidates(appEl, 0, &budget, matches, debugDump, seen);
+    CFRelease(appEl);
+    return matches;
+}
+
+static BOOL walk_is_live_activity_expanded(AXUIElementRef element, int depth) {
+    if (!element || depth > 8) return NO;
+
+    NSString *ident = copy_ax_string_attr(element, CFSTR("AXIdentifier"));
+    if ([ident isEqualToString:@"live-activity-expanded"] ||
+        [ident isEqualToString:@"av-module-expanded"]) {
+        return YES;
+    }
+
+    NSString *role = copy_ax_string_attr(element, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXPopover"] || [role isEqualToString:@"AXSheet"]) {
+        CGRect rect = CGRectZero;
+        if (get_ax_element_frame(element, &rect) &&
+            rect.size.width >= 150.0 && rect.size.height >= 75.0) {
+            return YES;
+        }
+    }
+
+    auto visitList = ^BOOL(CFStringRef attr) {
+        CFTypeRef val = nullptr;
+        if (AXUIElementCopyAttributeValue(element, attr, &val) != kAXErrorSuccess || !val) {
+            return NO;
+        }
+        NSArray *items = CFBridgingRelease(val);
+        if ([items isKindOfClass:[NSArray class]]) {
+            for (id child in items) {
+                if (walk_is_live_activity_expanded((__bridge AXUIElementRef)child, depth + 1)) {
+                    return YES;
+                }
+            }
+        }
+        return NO;
+    };
+
+    if (depth == 0 && visitList(kAXWindowsAttribute)) {
+        return YES;
+    }
+    return visitList(kAXChildrenAttribute);
+}
+
+static BOOL is_live_activity_expanded_in_agent() {
+    NSRunningApplication *agent = nil;
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        if ([app.bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"]) {
+            agent = app;
+            break;
+        }
+    }
+    if (!agent) return NO;
+
+    AXUIElementRef appEl = AXUIElementCreateApplication(agent.processIdentifier);
+    if (!appEl) return NO;
+    AXUIElementSetMessagingTimeout(appEl, 0.2f);
+    BOOL expanded = walk_is_live_activity_expanded(appEl, 0);
+    CFRelease(appEl);
+    return expanded;
+}
+
 static NSDictionary * _Nullable pick_closest_match(NSArray<NSDictionary *> *matches, CGPoint nearPoint) {
     if (matches.count == 0) return nil;
     NSDictionary *best = matches.firstObject;
@@ -662,11 +914,17 @@ static BOOL is_notification_center_open() {
     if (![windows isKindOfClass:[NSArray class]]) return NO;
 
     BOOL hasTallWindow = NO;
+    int32_t normalLevel = CGWindowLevelForKey(kCGNormalWindowLevelKey);
     for (id obj in windows) {
         if (![obj isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *info = (NSDictionary *)obj;
         NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
         if (!pidNum || pidNum.intValue != ncApp.processIdentifier) continue;
+        // Ignore desktop-level widgets hosted by NotificationCenter (layer <= normal).
+        NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
+        if (!layerNum || layerNum.intValue <= normalLevel) continue;
+        NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.01) continue;
         NSDictionary *bounds = info[(__bridge NSString *)kCGWindowBounds];
         NSNumber *height = bounds[@"Height"];
         if (height && height.doubleValue >= minHeight) {
@@ -758,6 +1016,8 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, assign) BOOL replayingClockClick;
 @property (nonatomic, assign) BOOL hasClickedClockFrame;
 @property (nonatomic, assign) CGRect clickedClockFrame;
+@property (nonatomic, assign) uint64_t clockReplaySessionID;
+@property (nonatomic, assign) BOOL loggedClockAXDenied;
 
 @property (nonatomic, strong, nullable) NSStatusItem *nowPlayingStatusItem;
 @property (nonatomic, assign) BOOL liftedForNowPlaying;
@@ -910,6 +1170,7 @@ struct NoLiveDaemonConfig {
     self.temporarilyLifted = NO;
     self.replayingClockClick = NO;
     self.hasClickedClockFrame = NO;
+    self.clockReplaySessionID += 1;
     self.liftedForNowPlaying = NO;
 
     [self removeFocusStatusItem];
@@ -1227,7 +1488,21 @@ struct NoLiveDaemonConfig {
             return;
         }
 
-        NSArray<NSValue *> *clocks = menu_bar_clock_frames();
+        AXError rootAXErr = kAXErrorSuccess;
+        NSArray<NSValue *> *clocks = menu_bar_clock_frames(&rootAXErr);
+        if (clocks.count == 0) {
+            self.hasClickedClockFrame = NO;
+            if (rootAXErr == kAXErrorAPIDisabled && !self.loggedClockAXDenied) {
+                self.loggedClockAXDenied = YES;
+                [self logError:@"clock passthrough blocked by macOS TCC (MenuBarAgent AX err=-25211, stale signature after rebuild). Remove and re-add /Applications/NoLive.app in System Settings → Privacy & Security → System & App Protection Override."];
+            } else if (rootAXErr != kAXErrorSuccess) {
+                [self logInfo:[NSString stringWithFormat:@"clock lookup returned 0 elements (AX err=%d)",
+                               (int)rootAXErr]];
+            }
+            return;
+        }
+        self.loggedClockAXDenied = NO;
+
         CGRect matched = CGRectZero;
         BOOL found = NO;
         for (NSValue *val in clocks) {
@@ -1245,6 +1520,7 @@ struct NoLiveDaemonConfig {
         }
 
         if (is_notification_center_open()) {
+            [self logInfo:@"clock click ignored: Notification Center is already open"];
             self.hasClickedClockFrame = NO;
             return;
         }
@@ -1265,6 +1541,8 @@ struct NoLiveDaemonConfig {
     self.replayingClockClick = YES;
     self.temporarilyLifted = YES;
     self.generation += 1;
+    self.clockReplaySessionID += 1;
+    uint64_t sid = self.clockReplaySessionID;
 
     if (self.activeAssertion) {
         [self invalidateAssertion:self.activeAssertion];
@@ -1281,26 +1559,109 @@ struct NoLiveDaemonConfig {
         }
     }
 
+    [self logInfo:@"clock clicked; lifting restriction to replay click"];
+
+    // Stage 1 (fast path): tight 25ms lift + 20ms settle (~45ms total) to minimize
+    // any visual flash of hidden Live Activities while still letting MenuBarAgent take the click.
     __weak NoLiveDaemonController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         NoLiveDaemonController *strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || !strongSelf.running || strongSelf.clockReplaySessionID != sid) return;
 
         if (!is_notification_center_open()) {
             post_synthetic_left_click(targetPoint);
         }
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             NoLiveDaemonController *innerSelf = weakSelf;
-            if (!innerSelf) return;
+            if (!innerSelf || !innerSelf.running || innerSelf.clockReplaySessionID != sid) return;
+
             innerSelf.temporarilyLifted = NO;
-            innerSelf.replayingClockClick = NO;
-            if (innerSelf.running && innerSelf.hideMenubar) {
+            if (innerSelf.hideMenubar) {
                 [innerSelf applyRestrictionForce:YES];
             }
+
+            // Poll briefly to confirm Notification Center opened; if MenuBarAgent missed
+            // the fast lift, retry once holding the lift until the panel appears.
+            [innerSelf verifyClockReplayOpenedForSession:sid
+                                             targetPoint:targetPoint
+                                               remaining:6];
         });
+    });
+}
+
+- (void)verifyClockReplayOpenedForSession:(uint64_t)sid
+                              targetPoint:(CGPoint)targetPoint
+                                remaining:(int)remaining {
+    if (!self.running || self.clockReplaySessionID != sid) return;
+
+    if (is_notification_center_open()) {
+        self.replayingClockClick = NO;
+        [self logInfo:@"Notification Center opened via clock passthrough"];
+        return;
+    }
+
+    if (remaining > 0) {
+        __weak NoLiveDaemonController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            NoLiveDaemonController *strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf verifyClockReplayOpenedForSession:sid
+                                                  targetPoint:targetPoint
+                                                    remaining:remaining - 1];
+            }
+        });
+        return;
+    }
+
+    // Stage 2 fallback: lift again for 110ms, click, and hold until panel appears (up to 700ms).
+    [self logInfo:@"clock fast replay did not open panel; retrying with held lift"];
+    self.temporarilyLifted = YES;
+    self.generation += 1;
+    if (self.activeAssertion) {
+        [self invalidateAssertion:self.activeAssertion];
+        self.activeAssertion = nil;
+    }
+
+    __weak NoLiveDaemonController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(110 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.running || strongSelf.clockReplaySessionID != sid) return;
+
+        if (!is_notification_center_open()) {
+            post_synthetic_left_click(targetPoint);
+        }
+        [strongSelf finishHeldClockReplayForSession:sid remaining:20];
+    });
+}
+
+- (void)finishHeldClockReplayForSession:(uint64_t)sid remaining:(int)remaining {
+    if (!self.running || self.clockReplaySessionID != sid) return;
+
+    BOOL opened = is_notification_center_open();
+    if (opened || remaining <= 0) {
+        self.temporarilyLifted = NO;
+        self.replayingClockClick = NO;
+        if (self.hideMenubar) {
+            [self applyRestrictionForce:YES];
+        }
+        [self logInfo:opened
+            ? @"Notification Center opened on held-lift retry"
+            : @"clock replay timed out waiting for Notification Center"];
+        return;
+    }
+
+    __weak NoLiveDaemonController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf finishHeldClockReplayForSession:sid remaining:remaining - 1];
+        }
     });
 }
 
@@ -1310,10 +1671,11 @@ struct NoLiveDaemonConfig {
     if (self.nowPlayingStatusItem) return;
     NSStatusItem *item =
         [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    item.autosaveName = @"NoLive.NowPlaying";
     NSStatusBarButton *button = item.button;
     if (button) {
         NSImage *img = [NSImage imageWithSystemSymbolName:@"play.circle"
-                                 accessibilityDescription:@"Now Playing"];
+                                 accessibilityDescription:@"NoLive Audio"];
         if (img) {
             NSImageSymbolConfiguration *cfg =
                 [NSImageSymbolConfiguration configurationWithPointSize:14.0
@@ -1325,6 +1687,8 @@ struct NoLiveDaemonConfig {
             button.title = @"▶";
         }
         button.toolTip = @"Now Playing (NoLive)";
+        [button setAccessibilityIdentifier:@"io.nolive.now-playing-proxy"];
+        [button setAccessibilityLabel:@"NoLive Audio"];
         button.target = self;
         button.action = @selector(handleNowPlayingButtonAction:);
         [button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
@@ -1672,7 +2036,8 @@ struct NoLiveDaemonConfig {
                                 attempt:(int)attempt {
     if (!self.running || !self.liftedForNowPlaying || self.nowPlayingSessionID != sid) return;
 
-    int64_t delayMs = (attempt == 0) ? 55 : ((attempt == 1) ? 75 : 100);
+    static const int64_t kAttemptDelaysMs[] = {60, 90, 120, 150};
+    int64_t delayMs = (attempt < 4) ? kAttemptDelaysMs[attempt] : 150;
     __weak NoLiveDaemonController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
@@ -1682,27 +2047,26 @@ struct NoLiveDaemonConfig {
             return;
         }
 
-        NSArray<NSDictionary *> *matches =
-            find_menubar_elements(@"com.apple.menuextra.now-playing", nil);
-        BOOL usedFallback = NO;
+        NSMutableArray<NSString *> *debugDump =
+            (strongSelf.verbose && attempt == 3) ? [NSMutableArray array] : nil;
+        NSArray<NSDictionary *> *matches = find_now_playing_live_activity_candidates(debugDump);
 
-        if (matches.count == 0 && attempt < 2) {
+        if (matches.count == 0 && attempt < 3) {
             [strongSelf attemptOpenNowPlayingForSession:sid
                                               nearPoint:nearPoint
                                                 attempt:attempt + 1];
             return;
         }
 
-        if (matches.count == 0) {
-            // No standalone Now Playing item active right now — fall back to Control Center.
-            matches = find_menubar_elements(@"com.apple.menuextra.controlcenter",
-                                            @"com.apple.menuextra.controlcenter-");
-            usedFallback = YES;
-        }
-
         NSDictionary *chosen = pick_closest_match(matches, nearPoint);
         if (!chosen) {
-            [strongSelf finishNowPlayingSessionWithReason:@"item-not-found"];
+            if (debugDump.count > 0) {
+                [strongSelf logInfo:@"Now Playing Live Activity not found; MenuBarAgent AX elements:"];
+                for (NSString *line in debugDump) {
+                    [strongSelf logInfo:[NSString stringWithFormat:@"  %@", line]];
+                }
+            }
+            [strongSelf finishNowPlayingSessionWithReason:@"now-playing-not-found"];
             return;
         }
 
@@ -1713,17 +2077,34 @@ struct NoLiveDaemonConfig {
         strongSelf.hasNowPlayingTargetPoint = YES;
 
         AXUIElementRef targetEl = (__bridge AXUIElementRef)chosen[@"element"];
-        AXError pressErr = AXUIElementPerformAction(targetEl, kAXPressAction);
+        NSArray<NSString *> *actions = chosen[@"actions"];
+        CFStringRef actionToRun =
+            [actions containsObject:@"expandLiveActivity"]
+                ? CFSTR("expandLiveActivity")
+                : kAXPressAction;
+        AXError pressErr = AXUIElementPerformAction(targetEl, actionToRun);
         if (pressErr != kAXErrorSuccess) {
             strongSelf.triedNowPlayingFallbackClick = YES;
             post_synthetic_left_click(center);
         }
 
-        [strongSelf logInfo:[NSString stringWithFormat:@"triggered %@ (AXPress=%d)",
-                             usedFallback ? @"Control Center (fallback)" : @"Now Playing",
+        [strongSelf logInfo:[NSString stringWithFormat:@"triggered Now Playing Live Activity (id=%@, subrole=%@, action=%@, err=%d)",
+                             chosen[@"identifier"],
+                             chosen[@"subrole"],
+                             (__bridge NSString *)actionToRun,
                              (int)pressErr]];
         [strongSelf startNowPlayingPopoverWatcherForSession:sid];
     });
+}
+
+- (BOOL)isNowPlayingPopoverCurrentlyOpen {
+    NSSet<NSNumber *> *current = snapshot_popover_window_numbers();
+    for (NSNumber *winNum in current) {
+        if (![self.nowPlayingBaselineWindows containsObject:winNum]) {
+            return YES;
+        }
+    }
+    return is_live_activity_expanded_in_agent();
 }
 
 - (void)startNowPlayingPopoverWatcherForSession:(uint64_t)sid {
@@ -1743,17 +2124,9 @@ struct NoLiveDaemonConfig {
             return;
         }
 
-        NSSet<NSNumber *> *current = snapshot_popover_window_numbers();
-        BOOL hasNewPopover = NO;
-        for (NSNumber *winNum in current) {
-            if (![strongSelf.nowPlayingBaselineWindows containsObject:winNum]) {
-                hasNewPopover = YES;
-                break;
-            }
-        }
-
+        BOOL isOpen = [strongSelf isNowPlayingPopoverCurrentlyOpen];
         CFTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - strongSelf.nowPlayingLiftStart;
-        if (hasNewPopover) {
+        if (isOpen) {
             strongSelf.sawNowPlayingPopover = YES;
             if (elapsed > 600.0) {
                 [strongSelf finishNowPlayingSessionWithReason:@"max-duration"];
@@ -1762,17 +2135,27 @@ struct NoLiveDaemonConfig {
         }
 
         if (strongSelf.sawNowPlayingPopover) {
-            // Popover was open and has now been dismissed.
             [strongSelf finishNowPlayingSessionWithReason:@"popover-closed"];
             return;
         }
 
-        // If AXPress returned success without actually opening a popover, fall back once to synthetic click.
-        if (!strongSelf.triedNowPlayingFallbackClick &&
-            strongSelf.hasNowPlayingTargetPoint &&
-            elapsed >= 0.35) {
+        // If AX action didn't visibly expand the pill, re-locate its fresh frame and click once.
+        if (!strongSelf.triedNowPlayingFallbackClick && elapsed >= 0.30) {
             strongSelf.triedNowPlayingFallbackClick = YES;
-            post_synthetic_left_click(strongSelf.nowPlayingTargetPoint);
+            NSArray<NSDictionary *> *freshMatches = find_now_playing_live_activity_candidates(nil);
+            NSDictionary *fresh = pick_closest_match(freshMatches, strongSelf.nowPlayingTargetPoint);
+            CGPoint pt = strongSelf.nowPlayingTargetPoint;
+            if (fresh) {
+                CGRect r = CGRectZero;
+                [(NSValue *)fresh[@"frame"] getValue:&r];
+                pt = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+                strongSelf.nowPlayingTargetPoint = pt;
+                strongSelf.hasNowPlayingTargetPoint = YES;
+            }
+            if (strongSelf.hasNowPlayingTargetPoint) {
+                [strongSelf logInfo:@"retrying Now Playing expansion with synthetic click"];
+                post_synthetic_left_click(pt);
+            }
             return;
         }
 

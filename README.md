@@ -29,6 +29,18 @@ curl -fsSL https://github.com/syscl/NoLive/releases/latest/download/install.sh |
 
 Installs `/Applications/NoLive.app`, links the `nolive` CLI, and starts a background LaunchAgent so your menu bar stays clean across reboots.
 
+### Required for Clock → Notification Center (and Optional Focus)
+
+1. **Allow clicking the menu bar clock to open Notification Center & Widgets:**
+   - Run `nolive grant` (or open **System Settings → Privacy & Security → System & App Protection Override**).
+   - Click **`+`** at the bottom-left and choose **`/Applications/NoLive.app`** (enable it if prompted).
+   - *(Tip: after upgrading an ad-hoc build, remove **`-`** and re-add **`+`** `/Applications/NoLive.app` once so macOS refreshes the permission.)*
+2. *(Optional)* **Keep Focus / Do Not Disturb visible in the menu bar:**
+   ```bash
+   nolive grant-focus          # pick the "DB" folder in ~/Library/DoNotDisturb (no Full Disk Access)
+   nolive install --focus
+   ```
+
 <details>
 <summary>Build from source</summary>
 
