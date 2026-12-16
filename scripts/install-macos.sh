@@ -55,18 +55,9 @@ resolve_cargo() {
 }
 
 resolve_sign_identity() {
-  if [ -n "${CODESIGN_IDENTITY:-}" ]; then
-    echo "$CODESIGN_IDENTITY"
-    return 0
-  fi
-  local id=""
-  id="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null \
-    | /usr/bin/awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-  if [ -z "$id" ]; then
-    id="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null \
-      | /usr/bin/awk -F'"' '/Apple Development:/ { print $2; exit }')"
-  fi
-  echo "${id:--}"
+  # Default to ad-hoc signing (`-`) so we never silently use a user's personal
+  # or corporate keychain certificate; opt in explicitly via CODESIGN_IDENTITY.
+  echo "${CODESIGN_IDENTITY:--}"
 }
 
 resolve_release_tag() {
