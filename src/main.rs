@@ -40,20 +40,16 @@ mod cli {
         Daemon {
             hide_menubar: bool,
             auto_hide_live_activity: bool,
-            clock_passthrough: bool,
-            now_playing_proxy: bool,
-            focus_proxy: bool,
             verbose: bool,
             excluded_bundles: Vec<String>,
-            allowed_bundles: Vec<String>,
         },
-        Grant,
-        GrantFocus {
+        Grant {
             direct_ui: bool,
         },
         Install {
             daemon_args: Vec<String>,
         },
+        Stop,
         Uninstall,
         VerifyHidden {
             client_id: String,
@@ -65,37 +61,33 @@ mod cli {
     fn print_usage() {
         println!(
             "\
-NoLive {VERSION} — Hide macOS 27.3+ Live Activities and fallback menu bar icon
+NoLive {VERSION} — Hide macOS 27.3+ Protection Override Live Activities and fallback menu bar icon
 
 USAGE:
     nolive <COMMAND> [OPTIONS]
 
 COMMANDS:
-    status [--json]           Show macOS API status, LaunchAgent state, and detected apps
+    install [OPTIONS]         Install and start background LaunchAgent
+    grant                     Grant App Data access to Control Center prefs (no Full Disk Access)
+    status [--json]           Show macOS API, Control Center allowlist, LaunchAgent, and app status
+    stop                      Stop the background LaunchAgent daemon
+    uninstall                 Stop LaunchAgent and restore Control Center allowlist default
     hide [CLIENT_ID ...]      Hide Live Activity for all detected apps (or specified IDs)
     show [CLIENT_ID ...]      Restore Live Activity for all detected apps (or specified IDs)
-    daemon [OPTIONS]          Run invisible background agent (auto-hide + menu bar hider)
-    grant                     Prompt & open System Settings for clock-click passthrough
-    grant-focus               Grant folder-only access to ~/Library/DoNotDisturb/DB for --focus
-    install [DAEMON_OPTS]     Install and start LaunchAgent (~/Library/LaunchAgents/io.nolive.agent.plist)
-    uninstall                 Stop and remove LaunchAgent
+    daemon [OPTIONS]          Run background agent in the foreground
 
 DAEMON OPTIONS:
-    --focus                   Show active Focus Mode / Do Not Disturb icon (auto-hides when off)
-    --now-playing             Show a Now Playing icon with built-in scrubbable progress popover
     --live-only               Only auto-hide Live Activities (do not hide menu bar icon)
-    --menubar-only            Only hide fallback menu bar icon (do not auto-hide new Live Activities)
+    --menubar-only            Only hide fallback menu bar icon (do not auto-hide Live Activities)
     --exclude <BUNDLE_ID>     Hide an additional menu bar bundle ID (repeatable)
-    --allow <BUNDLE_ID>       Force-keep a background helper's menu bar icon (repeatable)
-    --no-clock-passthrough    Do not replay clock clicks to Notification Center
     --verbose                 Print daemon events to stderr
 
 EXAMPLES:
+    nolive install
+    nolive grant
     nolive status
-    nolive hide
-    nolive show com.example.app
-    nolive install --focus --now-playing
-    nolive daemon --focus --verbose
+    nolive stop
+    nolive uninstall
 "
         );
     }
@@ -103,33 +95,19 @@ EXAMPLES:
     struct ParsedDaemonFlags {
         hide_menubar: bool,
         auto_hide_live_activity: bool,
-        clock_passthrough: bool,
-        now_playing_proxy: bool,
-        focus_proxy: bool,
         verbose: bool,
         excluded_bundles: Vec<String>,
-        allowed_bundles: Vec<String>,
     }
 
     fn parse_daemon_flags(args: &[String]) -> Result<ParsedDaemonFlags, String> {
         let mut hide_menubar = true;
         let mut auto_hide_live_activity = true;
-        let mut clock_passthrough = true;
-        let mut now_playing_proxy = false;
-        let mut focus_proxy = false;
         let mut verbose = false;
         let mut excluded_bundles = vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()];
-        let mut allowed_bundles = Vec::new();
 
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
-                "--focus" => {
-                    focus_proxy = true;
-                }
-                "--now-playing" => {
-                    now_playing_proxy = true;
-                }
                 "--live-only" => {
                     hide_menubar = false;
                     auto_hide_live_activity = true;
@@ -137,9 +115,6 @@ EXAMPLES:
                 "--menubar-only" => {
                     hide_menubar = true;
                     auto_hide_live_activity = false;
-                }
-                "--no-clock-passthrough" => {
-                    clock_passthrough = false;
                 }
                 "--verbose" | "-v" => {
                     verbose = true;
@@ -153,15 +128,6 @@ EXAMPLES:
                         excluded_bundles.push(val.clone());
                     }
                 }
-                "--allow" => {
-                    i += 1;
-                    let val = args
-                        .get(i)
-                        .ok_or_else(|| "--allow requires a bundle identifier".to_owned())?;
-                    if !allowed_bundles.iter().any(|b| b == val) {
-                        allowed_bundles.push(val.clone());
-                    }
-                }
                 other => {
                     return Err(format!("unknown daemon option: {other}"));
                 }
@@ -172,12 +138,8 @@ EXAMPLES:
         Ok(ParsedDaemonFlags {
             hide_menubar,
             auto_hide_live_activity,
-            clock_passthrough,
-            now_playing_proxy,
-            focus_proxy,
             verbose,
             excluded_bundles,
-            allowed_bundles,
         })
     }
 
@@ -211,36 +173,28 @@ EXAMPLES:
                 Ok(Command::Daemon {
                     hide_menubar: f.hide_menubar,
                     auto_hide_live_activity: f.auto_hide_live_activity,
-                    clock_passthrough: f.clock_passthrough,
-                    now_playing_proxy: f.now_playing_proxy,
-                    focus_proxy: f.focus_proxy,
                     verbose: f.verbose,
                     excluded_bundles: f.excluded_bundles,
-                    allowed_bundles: f.allowed_bundles,
                 })
             }
             "grant" => {
                 if !rest.is_empty() {
                     return Err(format!("unexpected arguments for grant: {}", rest.join(" ")));
                 }
-                Ok(Command::Grant)
+                Ok(Command::Grant { direct_ui: false })
             }
-            "grant-focus" => {
-                if !rest.is_empty() {
-                    return Err(format!(
-                        "unexpected arguments for grant-focus: {}",
-                        rest.join(" ")
-                    ));
-                }
-                Ok(Command::GrantFocus { direct_ui: false })
-            }
-            "--_grant-focus-ui" => Ok(Command::GrantFocus { direct_ui: true }),
+            "--_grant-ui" => Ok(Command::Grant { direct_ui: true }),
             "install" => {
-                // Validate forwarded daemon options up front.
                 let _ = parse_daemon_flags(rest)?;
                 Ok(Command::Install {
                     daemon_args: rest.to_vec(),
                 })
+            }
+            "stop" => {
+                if !rest.is_empty() {
+                    return Err(format!("unexpected arguments for stop: {}", rest.join(" ")));
+                }
+                Ok(Command::Stop)
             }
             "uninstall" => {
                 if !rest.is_empty() {
@@ -286,9 +240,12 @@ EXAMPLES:
         let macos = bridge::macos_version();
         let bundle_id = bridge::bundle_identifier();
         let live_api = bridge::live_activity_api_available();
-        let menubar_api = bridge::menubar_api_available();
-        let ax_trusted = bridge::is_ax_trusted();
-        let focus_readable = bridge::is_focus_db_readable();
+        let cc_access = bridge::is_controlcenter_access_granted();
+        let allowlist_applied = if cc_access {
+            bridge::is_allowlist_disallowed(DEFAULT_EXCLUDED_BUNDLE_ID).unwrap_or(false)
+        } else {
+            false
+        };
         let agent_installed = launchagent::is_installed();
         let agent_loaded = launchagent::is_loaded();
         let clients = bridge::enumerate_clients();
@@ -304,14 +261,13 @@ EXAMPLES:
                 ));
             }
             println!(
-                r#"{{"version":{},"macos":{},"bundle_id":{},"live_activity_api":{},"menubar_api":{},"ax_trusted":{},"focus_db_readable":{},"launchagent_installed":{},"launchagent_running":{},"clients":[{}]}}"#,
+                r#"{{"version":{},"macos":{},"bundle_id":{},"live_activity_api":{},"controlcenter_access":{},"allowlist_applied":{},"launchagent_installed":{},"launchagent_running":{},"clients":[{}]}}"#,
                 json_escape(VERSION),
                 json_escape(&macos),
                 json_escape(&bundle_id),
                 live_api,
-                menubar_api,
-                ax_trusted,
-                focus_readable,
+                cc_access,
+                allowlist_applied,
                 agent_installed,
                 agent_loaded,
                 items.join(",")
@@ -320,9 +276,9 @@ EXAMPLES:
         }
 
         println!("NoLive {VERSION}");
-        println!("  macOS:                {macos}");
+        println!("  macOS:           {macos}");
         println!(
-            "  Bundle ID:            {}",
+            "  Bundle ID:       {}",
             if bundle_id.is_empty() {
                 "(none)"
             } else {
@@ -330,31 +286,23 @@ EXAMPLES:
             }
         );
         println!(
-            "  Live Activity API:    {}",
+            "  Live Activity:   {}",
             if live_api { "available" } else { "unavailable" }
         );
         println!(
-            "  MenuBarClientCore:    {}",
-            if menubar_api { "available" } else { "unavailable" }
-        );
-        println!(
-            "  AX Clock Passthrough: {}",
-            if ax_trusted {
-                "granted"
+            "  Control Center:  {}",
+            if cc_access {
+                if allowlist_applied {
+                    "granted (allowlist applied)"
+                } else {
+                    "granted (not yet applied)"
+                }
             } else {
-                "not granted (optional; run `nolive grant`)"
+                "not granted (run `nolive grant`)"
             }
         );
         println!(
-            "  Focus DB Access:      {}",
-            if focus_readable {
-                "granted"
-            } else {
-                "not granted (optional; run `nolive grant-focus`)"
-            }
-        );
-        println!(
-            "  LaunchAgent:          {} ({})",
+            "  LaunchAgent:     {} ({})",
             if agent_installed {
                 "installed"
             } else {
@@ -495,6 +443,18 @@ EXAMPLES:
             .map_err(|e| format!("failed to resolve current executable path: {e}"))
     }
 
+    fn find_installed_app_bundle() -> Option<PathBuf> {
+        ["/Applications/NoLive.app".to_owned()]
+            .into_iter()
+            .chain(
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| format!("{h}/Applications/NoLive.app")),
+            )
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+    }
+
     pub fn run() -> i32 {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
         let cmd = match parse_args(&raw_args) {
@@ -520,55 +480,28 @@ EXAMPLES:
             Command::Daemon {
                 hide_menubar,
                 auto_hide_live_activity,
-                clock_passthrough,
-                now_playing_proxy,
-                focus_proxy,
                 verbose,
                 excluded_bundles,
-                allowed_bundles,
             } => {
                 let cfg = DaemonConfig {
                     hide_menubar,
                     auto_hide_live_activity,
-                    clock_passthrough,
-                    now_playing_proxy,
-                    focus_proxy,
                     verbose,
                     excluded_bundles,
-                    allowed_bundles,
                 };
                 bridge::run_daemon(&cfg)
             }
-            Command::Grant => {
-                let trusted = bridge::request_ax_access();
-                if trusted {
-                    println!("Accessibility / System & App Protection Override is already granted.");
-                } else {
-                    println!("Opened System Settings → Privacy & Security → System & App Protection Override.");
-                    println!("Click '+' at the bottom-left and choose /Applications/NoLive.app (then toggle it on)");
-                    println!("so 1-click Now Playing and Clock → Notification Center work seamlessly.");
-                }
-                0
-            }
-            Command::GrantFocus { direct_ui } => {
-                let installed_bundle = ["/Applications/NoLive.app".to_owned()]
-                    .into_iter()
-                    .chain(
-                        std::env::var("HOME")
-                            .ok()
-                            .map(|h| format!("{h}/Applications/NoLive.app")),
-                    )
-                    .map(PathBuf::from)
-                    .find(|p| p.exists());
-
+            Command::Grant { direct_ui } => {
                 if !direct_ui
-                    && let Some(app_bundle) = installed_bundle
+                    && let Some(app_bundle) = find_installed_app_bundle()
                 {
-                    // Launch via LaunchServices so macOS attributes the NSOpenPanel
-                    // folder grant directly to NoLive.app (io.nolive.app)
-                    // rather than the calling terminal/IDE.
-                    println!("Opening folder picker via {}…", app_bundle.display());
-                    println!("Select the 'DB' folder inside ~/Library/DoNotDisturb to grant read-only Focus access.");
+                    println!(
+                        "Requesting Control Center preferences access via {}…",
+                        app_bundle.display()
+                    );
+                    println!(
+                        "Click 'Allow' on macOS's App Data prompt (no Full Disk Access required)."
+                    );
                     match std::process::Command::new("/usr/bin/open")
                         .args([
                             "-n",
@@ -576,29 +509,37 @@ EXAMPLES:
                             "-a",
                             &app_bundle.to_string_lossy(),
                             "--args",
-                            "--_grant-focus-ui",
+                            "--_grant-ui",
                         ])
                         .status()
                     {
                         Ok(st) if st.success() => {
-                            println!("Focus folder grant completed. Enable with `nolive install --focus`.");
+                            if launchagent::kickstart_if_loaded() {
+                                println!("Control Center access granted and applied.");
+                            } else {
+                                println!("Control Center access granted. Start the background agent with `nolive install`.");
+                            }
                             return 0;
                         }
                         Ok(_) => {
-                            eprintln!("Focus folder grant was cancelled or did not select ~/Library/DoNotDisturb/DB.");
+                            eprintln!("Control Center preferences access was not granted.");
+                            eprintln!(
+                                "  If macOS did not prompt (previously denied), allow NoLive under:"
+                            );
+                            eprintln!("  System Settings → Privacy & Security → App Data.");
                             return 1;
                         }
                         Err(e) => {
-                            eprintln!("error: failed to launch NoLive.app for Focus grant: {e}");
+                            eprintln!("error: failed to launch NoLive.app for grant: {e}");
                             return 1;
                         }
                     }
                 }
-                if bridge::request_focus_db_access() {
-                    println!("Granted read-only access to ~/Library/DoNotDisturb/DB.");
+                if bridge::request_controlcenter_access() {
+                    println!("Granted access to Control Center menu bar preferences.");
                     0
                 } else {
-                    eprintln!("Focus folder grant was cancelled or could not read ~/Library/DoNotDisturb/DB/Assertions.json.");
+                    eprintln!("Control Center preferences access was not granted.");
                     1
                 }
             }
@@ -619,13 +560,13 @@ EXAMPLES:
                     1
                 }
             },
-            Command::Uninstall => match launchagent::uninstall() {
-                Ok(Some(plist)) => {
-                    println!("Stopped and removed LaunchAgent: {}", plist.display());
+            Command::Stop => match launchagent::stop() {
+                Ok(true) => {
+                    println!("Stopped LaunchAgent (run `nolive install` to start again).");
                     0
                 }
-                Ok(None) => {
-                    println!("LaunchAgent was not installed.");
+                Ok(false) => {
+                    println!("LaunchAgent is already stopped.");
                     0
                 }
                 Err(e) => {
@@ -633,6 +574,36 @@ EXAMPLES:
                     1
                 }
             },
+            Command::Uninstall => {
+                let restored = if bridge::is_controlcenter_access_granted()
+                    && bridge::is_allowlist_disallowed(DEFAULT_EXCLUDED_BUNDLE_ID) == Some(true)
+                {
+                    bridge::restore_allowlist_entry(DEFAULT_EXCLUDED_BUNDLE_ID)
+                } else {
+                    false
+                };
+                match launchagent::uninstall() {
+                    Ok(Some(plist)) => {
+                        println!("Stopped and removed LaunchAgent: {}", plist.display());
+                        if restored {
+                            println!("Restored Control Center menu bar allowlist default.");
+                        }
+                        0
+                    }
+                    Ok(None) => {
+                        if restored {
+                            println!("Restored Control Center menu bar allowlist default.");
+                        } else {
+                            println!("LaunchAgent was not installed.");
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                }
+            }
             Command::VerifyHidden { client_id } => {
                 if bridge::is_live_activity_hidden(&client_id) {
                     0
@@ -654,11 +625,20 @@ EXAMPLES:
         #[test]
         fn parses_basic_commands() {
             assert_eq!(parse_args(&[]).unwrap(), Command::Help);
-            assert_eq!(parse_args(&s(&["status"])).unwrap(), Command::Status { json: false });
+            assert_eq!(
+                parse_args(&s(&["status"])).unwrap(),
+                Command::Status { json: false }
+            );
             assert_eq!(
                 parse_args(&s(&["status", "--json"])).unwrap(),
                 Command::Status { json: true }
             );
+            assert_eq!(
+                parse_args(&s(&["grant"])).unwrap(),
+                Command::Grant { direct_ui: false }
+            );
+            assert_eq!(parse_args(&s(&["stop"])).unwrap(), Command::Stop);
+            assert_eq!(parse_args(&s(&["uninstall"])).unwrap(), Command::Uninstall);
             assert_eq!(
                 parse_args(&s(&["hide", "com.foo.bar"])).unwrap(),
                 Command::Hide {
@@ -669,122 +649,119 @@ EXAMPLES:
 
         #[test]
         fn parses_daemon_flags_and_excludes() {
-            let cmd = parse_args(&s(&[
-                "daemon",
-                "--focus",
-                "--now-playing",
-                "--exclude",
-                "com.example.extra",
-                "--allow",
-                "com.example.helper",
-                "--no-clock-passthrough",
-                "--verbose",
-            ]))
-            .unwrap();
             assert_eq!(
-                cmd,
+                parse_args(&s(&["daemon"])).unwrap(),
                 Command::Daemon {
                     hide_menubar: true,
                     auto_hide_live_activity: true,
-                    clock_passthrough: false,
-                    now_playing_proxy: true,
-                    focus_proxy: true,
-                    verbose: true,
-                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID, "com.example.extra"]),
-                    allowed_bundles: s(&["com.example.helper"]),
+                    verbose: false,
+                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID]),
                 }
             );
+
             assert_eq!(
-                parse_args(&s(&["grant-focus"])).unwrap(),
-                Command::GrantFocus { direct_ui: false }
+                parse_args(&s(&[
+                    "daemon",
+                    "--exclude",
+                    "com.example.extra",
+                    "--verbose",
+                ]))
+                .unwrap(),
+                Command::Daemon {
+                    hide_menubar: true,
+                    auto_hide_live_activity: true,
+                    verbose: true,
+                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID, "com.example.extra"]),
+                }
             );
+
+            assert_eq!(
+                parse_args(&s(&["daemon", "--live-only"])).unwrap(),
+                Command::Daemon {
+                    hide_menubar: false,
+                    auto_hide_live_activity: true,
+                    verbose: false,
+                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID]),
+                }
+            );
+
+            assert!(parse_args(&s(&["daemon", "--unknown"])).is_err());
         }
 
         #[test]
-        fn parses_focus_json_active_and_inactive() {
-            use crate::bridge::FocusParseResult;
+        fn mutates_tracked_applications_binary_plist() {
+            use crate::bridge::TrackedAppsOp;
 
-            let cfg = r#"{
-                "header": {"version": 3},
-                "data": [{
-                    "modeConfigurations": {
-                        "com.apple.donotdisturb.mode.default": {
-                            "mode": {
-                                "modeIdentifier": "com.apple.donotdisturb.mode.default",
-                                "name": "Do Not Disturb",
-                                "symbolImageName": "moon.fill"
-                            }
-                        },
-                        "com.apple.sleep.sleep-mode": {
-                            "mode": {
-                                "modeIdentifier": "com.apple.sleep.sleep-mode",
-                                "name": "Sleep",
-                                "symbolImageName": "bed.double.fill"
-                            }
-                        }
-                    }
-                }]
-            }"#;
+            // Insert into empty plist.
+            let (data1, changed1) = bridge::mutate_tracked_apps_for_test(
+                None,
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(changed1);
+            assert!(data1.starts_with(b"bplist00"));
 
-            let active_dnd = r#"{
-                "header": {"version": 8},
-                "data": [{
-                    "storeAssertionRecords": [{
-                        "assertionDetails": {
-                            "assertionDetailsModeIdentifier": "com.apple.donotdisturb.mode.default"
-                        }
-                    }]
-                }]
-            }"#;
-            assert_eq!(
-                bridge::parse_focus_json_for_test(cfg, active_dnd),
-                FocusParseResult::Active {
-                    name: "Do Not Disturb".to_owned(),
-                    symbol: "moon.fill".to_owned(),
-                }
-            );
+            // Idempotent when already disallowed.
+            let (data2, changed2) = bridge::mutate_tracked_apps_for_test(
+                Some(&data1),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(!changed2);
+            assert_eq!(data1, data2);
 
-            let wrapped_sleep = r#"{
-                "header": {"version": 8},
-                "data": [{
-                    "storeAssertionRecords": [{
-                        "assertion": {
-                            "assertionDetails": {
-                                "assertionDetailsModeIdentifier": "com.apple.sleep.sleep-mode"
-                            }
-                        }
-                    }]
-                }]
-            }"#;
-            assert_eq!(
-                bridge::parse_focus_json_for_test(cfg, wrapped_sleep),
-                FocusParseResult::Active {
-                    name: "Sleep".to_owned(),
-                    symbol: "bed.double.fill".to_owned(),
-                }
-            );
+            // Add a second app and flip the first to allowed, then back to disallowed.
+            let (data3, changed3) = bridge::mutate_tracked_apps_for_test(
+                Some(&data1),
+                "com.example.other",
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(changed3);
 
-            // Ended sessions only appear under storeInvalidationRecords and must report Inactive.
-            let inactive_only_invalidations = r#"{
-                "header": {"version": 8},
-                "data": [{
-                    "storeInvalidationRecords": [{
-                        "assertion": {
-                            "assertionDetails": {
-                                "assertionDetailsModeIdentifier": "com.apple.donotdisturb.mode.default"
-                            }
-                        }
-                    }]
-                }]
-            }"#;
-            assert_eq!(
-                bridge::parse_focus_json_for_test(cfg, inactive_only_invalidations),
-                FocusParseResult::Inactive
-            );
+            let (data4, changed4) = bridge::mutate_tracked_apps_for_test(
+                Some(&data3),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Allow,
+            )
+            .unwrap();
+            assert!(changed4);
 
-            assert_eq!(
-                bridge::parse_focus_json_for_test("not json", active_dnd),
-                FocusParseResult::Unavailable
+            let (data5, changed5) = bridge::mutate_tracked_apps_for_test(
+                Some(&data4),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            assert!(changed5);
+
+            // Remove the first entry; second entry stays and removing again is a no-op.
+            let (data6, changed6) = bridge::mutate_tracked_apps_for_test(
+                Some(&data5),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Remove,
+            )
+            .unwrap();
+            assert!(changed6);
+
+            let (_, changed7) = bridge::mutate_tracked_apps_for_test(
+                Some(&data6),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Remove,
+            )
+            .unwrap();
+            assert!(!changed7);
+
+            // Corrupted plist returns error instead of clobbering.
+            assert!(
+                bridge::mutate_tracked_apps_for_test(
+                    Some(b"not-a-plist"),
+                    DEFAULT_EXCLUDED_BUNDLE_ID,
+                    TrackedAppsOp::Disallow
+                )
+                .is_err()
             );
         }
 
