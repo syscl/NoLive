@@ -41,8 +41,9 @@ type ClientCallback = extern "C" fn(*const c_char, *const c_char, bool, *mut c_v
 
 unsafe extern "C" {
     fn nolive_live_activity_api_available() -> bool;
+    fn nolive_universalaccess_writable() -> bool;
     fn nolive_controlcenter_access_granted() -> bool;
-    fn nolive_request_controlcenter_access() -> bool;
+    fn nolive_request_required_access() -> bool;
     fn nolive_allowlist_is_disallowed(bundle_id: *const c_char) -> i32;
     fn nolive_allowlist_restore(bundle_id: *const c_char) -> bool;
     #[cfg(test)]
@@ -68,12 +69,16 @@ pub fn live_activity_api_available() -> bool {
     unsafe { nolive_live_activity_api_available() }
 }
 
+pub fn is_universalaccess_writable() -> bool {
+    unsafe { nolive_universalaccess_writable() }
+}
+
 pub fn is_controlcenter_access_granted() -> bool {
     unsafe { nolive_controlcenter_access_granted() }
 }
 
-pub fn request_controlcenter_access() -> bool {
-    unsafe { nolive_request_controlcenter_access() }
+pub fn request_required_access() -> bool {
+    unsafe { nolive_request_required_access() }
 }
 
 /// Returns `Some(true)` if disallowed in Control Center's trackedApplications,

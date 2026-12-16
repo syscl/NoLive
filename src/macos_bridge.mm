@@ -143,33 +143,28 @@ static NSDictionary<NSString *, NSString *> *collect_detected_clients() {
 // Stage 2: Control Center Menu Bar Allowlist (Native, Zero Side Effects, No FDA)
 // ---------------------------------------------------------------------------
 
+static NSString *const kUniversalAccessBookmarkDefaultsKey = @"NoLiveUniversalAccessBookmark";
 static NSString *const kControlCenterBookmarkDefaultsKey = @"NoLiveControlCenterBookmark";
 static CFStringRef const kTrackedApplicationsKey = CFSTR("trackedApplications");
 static CFStringRef const kAXVisualSupportBundleID = CFSTR("com.apple.accessibility.AXVisualSupportAgent");
 static CFStringRef const kStatusItemVisibleCCKey = CFSTR("NSStatusItem VisibleCC Item-0");
 
-static NSURL *controlcenter_prefs_dir_url() {
-    NSString *home = NSHomeDirectory();
-    return [NSURL fileURLWithPath:
-        [home stringByAppendingPathComponent:
-            @"Library/Group Containers/group.com.apple.controlcenter/Library/Preferences"]
-                      isDirectory:YES];
-}
+@interface NoLiveTargetPathPanelDelegate : NSObject <NSOpenSavePanelDelegate>
+@property (nonatomic, copy) NSString *allowedPath;
+@end
 
-static NSString *controlcenter_domain_path() {
-    return [controlcenter_prefs_dir_url().path
-        stringByAppendingPathComponent:@"group.com.apple.controlcenter"];
+@implementation NoLiveTargetPathPanelDelegate
+- (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
+    (void)sender;
+    if (!url || !self.allowedPath) return NO;
+    return [url.URLByStandardizingPath.path isEqualToString:self.allowedPath];
 }
+@end
 
-static NSString *controlcenter_plist_path() {
-    return [controlcenter_prefs_dir_url().path
-        stringByAppendingPathComponent:@"group.com.apple.controlcenter.plist"];
-}
-
-static NSURL * _Nullable activate_stored_controlcenter_bookmark() {
+static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults synchronize];
-    NSData *bookmarkData = [defaults dataForKey:kControlCenterBookmarkDefaultsKey];
+    NSData *bookmarkData = [defaults dataForKey:defaultsKey];
     if (!bookmarkData) return nil;
 
     BOOL isStale = NO;
@@ -201,11 +196,122 @@ static NSURL * _Nullable activate_stored_controlcenter_bookmark() {
                                                error:nil];
         }
         if (refreshed) {
-            [defaults setObject:refreshed forKey:kControlCenterBookmarkDefaultsKey];
+            [defaults setObject:refreshed forKey:defaultsKey];
             [defaults synchronize];
         }
     }
     return url;
+}
+
+static void save_bookmark_for_url(NSURL *url, NSString *defaultsKey) {
+    if (!url) return;
+    NSData *bookmark = [url bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
+                     includingResourceValuesForKeys:nil
+                                      relativeToURL:nil
+                                              error:nil];
+    if (!bookmark) {
+        bookmark = [url bookmarkDataWithOptions:0
+                 includingResourceValuesForKeys:nil
+                                  relativeToURL:nil
+                                          error:nil];
+    }
+    if (bookmark) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:bookmark forKey:defaultsKey];
+        [defaults synchronize];
+    }
+}
+
+static NSString *universalaccess_plist_path() {
+    return [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Library/Preferences/com.apple.universalaccess.plist"];
+}
+
+static NSURL * _Nullable activate_stored_universalaccess_bookmark() {
+    return activate_stored_bookmark_for_key(kUniversalAccessBookmarkDefaultsKey);
+}
+
+static BOOL universalaccess_writable_silent() {
+    NSString *plistPath = universalaccess_plist_path();
+    pid_t pid = getpid();
+    int flags = kSandboxFilterPath | kSandboxCheckNoReport;
+    return sandbox_check(pid, "file-write-data", flags, plistPath.fileSystemRepresentation) == 0;
+}
+
+static BOOL request_universalaccess_write_via_ui() {
+    NSURL *scoped = activate_stored_universalaccess_bookmark();
+    if (universalaccess_writable_silent()) {
+        if (scoped) [scoped stopAccessingSecurityScopedResource];
+        return YES;
+    }
+    if (scoped) [scoped stopAccessingSecurityScopedResource];
+
+    NSString *plistPath = universalaccess_plist_path();
+    [NSApp activateIgnoringOtherApps:YES];
+    int fd = open(plistPath.fileSystemRepresentation, O_RDWR);
+    if (fd >= 0) {
+        close(fd);
+        if (universalaccess_writable_silent()) {
+            return YES;
+        }
+    }
+
+    NSURL *plistURL = [NSURL fileURLWithPath:plistPath isDirectory:NO].URLByStandardizingPath;
+    NSURL *prefsDir = [plistURL URLByDeletingLastPathComponent];
+
+    NoLiveTargetPathPanelDelegate *delegate = [[NoLiveTargetPathPanelDelegate alloc] init];
+    delegate.allowedPath = plistURL.path;
+
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.delegate = delegate;
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.canCreateDirectories = NO;
+    panel.showsHiddenFiles = YES;
+    panel.directoryURL = prefsDir;
+    panel.title = @"Allow Hiding Protection Override Live Activities";
+    panel.message = @"Select “com.apple.universalaccess.plist” (type its name to jump straight to it) so NoLive can opt apps out of Live Activities without Full Disk Access.";
+    panel.prompt = @"Allow Access";
+
+    [NSApp activateIgnoringOtherApps:YES];
+    NSModalResponse response = [panel runModal];
+    if (response != NSModalResponseOK || !panel.URL) {
+        return universalaccess_writable_silent();
+    }
+
+    NSURL *picked = panel.URL.URLByStandardizingPath;
+    if (![picked.path isEqualToString:plistURL.path]) {
+        return universalaccess_writable_silent();
+    }
+
+    save_bookmark_for_url(picked, kUniversalAccessBookmarkDefaultsKey);
+    [picked startAccessingSecurityScopedResource];
+    BOOL granted = universalaccess_writable_silent();
+    [picked stopAccessingSecurityScopedResource];
+    return granted;
+}
+
+static NSURL *controlcenter_prefs_dir_url() {
+    NSString *home = NSHomeDirectory();
+    return [NSURL fileURLWithPath:
+        [home stringByAppendingPathComponent:
+            @"Library/Group Containers/group.com.apple.controlcenter/Library/Preferences"]
+                      isDirectory:YES];
+}
+
+static NSString *controlcenter_domain_path() {
+    return [controlcenter_prefs_dir_url().path
+        stringByAppendingPathComponent:@"group.com.apple.controlcenter"];
+}
+
+static NSString *controlcenter_plist_path() {
+    return [controlcenter_prefs_dir_url().path
+        stringByAppendingPathComponent:@"group.com.apple.controlcenter.plist"];
+}
+
+static NSURL * _Nullable activate_stored_controlcenter_bookmark() {
+    return activate_stored_bookmark_for_key(kControlCenterBookmarkDefaultsKey);
 }
 
 /// Checks R+W access silently via kernel sandbox_check (zero TCC prompts, zero log noise).
@@ -269,21 +375,7 @@ static BOOL request_controlcenter_access_via_ui() {
     }
 
     NSURL *picked = panel.URL.URLByStandardizingPath;
-    NSData *bookmark = [picked bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
-                        includingResourceValuesForKeys:nil
-                                         relativeToURL:nil
-                                                 error:nil];
-    if (!bookmark) {
-        bookmark = [picked bookmarkDataWithOptions:0
-                    includingResourceValuesForKeys:nil
-                                     relativeToURL:nil
-                                             error:nil];
-    }
-    if (bookmark) {
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        [defaults setObject:bookmark forKey:kControlCenterBookmarkDefaultsKey];
-        [defaults synchronize];
-    }
+    save_bookmark_for_url(picked, kControlCenterBookmarkDefaultsKey);
 
     [picked startAccessingSecurityScopedResource];
     BOOL granted = controlcenter_access_granted_silent();
@@ -569,6 +661,9 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, copy) NSSet<NSString *> *excludedBundles;
 @property (nonatomic, assign) BOOL running;
 
+@property (nonatomic, strong, nullable) NSURL *universalAccessScopedURL;
+@property (nonatomic, assign) BOOL loggedUniversalAccessDenied;
+
 @property (nonatomic, strong, nullable) NSURL *controlCenterScopedURL;
 @property (nonatomic, strong, nullable) dispatch_source_t allowlistDirVnodeSource;
 @property (nonatomic, strong, nullable) dispatch_source_t allowlistCheckTimer;
@@ -638,6 +733,7 @@ struct NoLiveDaemonConfig {
 
     if (self.autoHideLiveActivity) {
         if (lib_accessibility_api().get_hidden && lib_accessibility_api().set_hidden) {
+            self.universalAccessScopedURL = activate_stored_universalaccess_bookmark();
             [self sweepLiveActivitiesWithReason:@"startup"];
             [self installLiveActivityWatchers];
         } else {
@@ -650,9 +746,10 @@ struct NoLiveDaemonConfig {
     }
 
     if (self.verbose) {
-        [self logInfo:[NSString stringWithFormat:@"daemon active (live_auto_hide=%d, hide_menubar=%d, cc_access=%d)",
+        [self logInfo:[NSString stringWithFormat:@"daemon active (live_auto_hide=%d, hide_menubar=%d, ua_write=%d, cc_access=%d)",
                        self.autoHideLiveActivity,
                        self.hideMenubar,
+                       universalaccess_writable_silent(),
                        controlcenter_access_granted_silent()]];
     }
 }
@@ -667,6 +764,11 @@ struct NoLiveDaemonConfig {
     self.running = NO;
 
     [self stopAllowlistMode];
+
+    if (self.universalAccessScopedURL) {
+        [self.universalAccessScopedURL stopAccessingSecurityScopedResource];
+        self.universalAccessScopedURL = nil;
+    }
 
     if (self.liveSweepTimer) {
         dispatch_source_cancel(self.liveSweepTimer);
@@ -714,6 +816,20 @@ struct NoLiveDaemonConfig {
     const auto &api = lib_accessibility_api();
     if (!api.get_hidden || !api.set_hidden) return;
 
+    if (!universalaccess_writable_silent()) {
+        if (!self.universalAccessScopedURL) {
+            self.universalAccessScopedURL = activate_stored_universalaccess_bookmark();
+        }
+        if (!universalaccess_writable_silent()) {
+            if (!self.loggedUniversalAccessDenied) {
+                self.loggedUniversalAccessDenied = YES;
+                [self logError:@"Universal Access preferences write not granted. Run `nolive grant` (no Full Disk Access required)."];
+            }
+            return;
+        }
+    }
+    self.loggedUniversalAccessDenied = NO;
+
     NSDictionary<NSString *, NSString *> *clients = collect_detected_clients();
     NSUInteger hiddenNow = 0;
 
@@ -737,6 +853,12 @@ struct NoLiveDaemonConfig {
                 [self logInfo:[NSString stringWithFormat:@"auto-hid Live Activity for self (%@)", selfID]];
             }
         }
+    }
+
+    if (hiddenNow > 0 && self.hideMenubar) {
+        // AXVisualSupportAgent creates its fallback menu bar icon right after
+        // Live Activities are dismissed; wait 2s for it to register, then flip live.
+        [self scheduleAllowlistCheckAfter:2.0 reason:@"liveHidden" allowLiveFlip:YES];
     }
 
     if (hiddenNow == 0 && [reason isEqualToString:@"startup"]) {
@@ -775,7 +897,7 @@ struct NoLiveDaemonConfig {
                                      if (strongSelf && strongSelf.running) {
                                          [strongSelf scheduleDebouncedLiveSweep:@"eventTapAdded"];
                                          if (strongSelf.hideMenubar) {
-                                             [strongSelf scheduleAllowlistCheckAfter:1.2 reason:@"eventTapAdded"];
+                                             [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"eventTapAdded" allowLiveFlip:NO];
                                          }
                                      }
                                  }) == NOTIFY_STATUS_OK) {
@@ -804,7 +926,10 @@ struct NoLiveDaemonConfig {
 - (void)startAllowlistMode {
     self.controlCenterScopedURL = activate_stored_controlcenter_bookmark();
     [self installAllowlistWatchers];
-    [self ensureAllowlistAppliedWithReason:@"startup" allowLiveFlip:YES];
+    // Write isAllowed=false immediately, then perform the live true->false flip
+    // 2s later once any startup Live Activity opt-out has settled.
+    [self ensureAllowlistAppliedWithReason:@"startup" allowLiveFlip:NO];
+    [self scheduleAllowlistCheckAfter:2.0 reason:@"startup" allowLiveFlip:YES];
 }
 
 - (void)stopAllowlistMode {
@@ -911,14 +1036,17 @@ struct NoLiveDaemonConfig {
     self.allowlistCheckTimer = timer;
 }
 
-- (void)scheduleAllowlistCheckAfter:(double)seconds reason:(NSString *)reason {
+- (void)scheduleAllowlistCheckAfter:(double)seconds
+                             reason:(NSString *)reason
+                      allowLiveFlip:(BOOL)allowLiveFlip {
     __weak NoLiveDaemonController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NoLiveDaemonController *strongSelf = weakSelf;
         if (strongSelf && strongSelf.running) {
             BOOL iconVisible = is_ax_visual_support_icon_visible();
-            [strongSelf ensureAllowlistAppliedWithReason:reason allowLiveFlip:iconVisible];
+            [strongSelf ensureAllowlistAppliedWithReason:reason
+                                           allowLiveFlip:(allowLiveFlip || iconVisible)];
         }
     });
 }
@@ -971,10 +1099,10 @@ struct NoLiveDaemonConfig {
         [self recordControlCenterPlistStat];
     }
 
-    // Trigger live `isAllowed: true -> false` transition when needed so MenuBarAgent
-    // unregisters an already-shown AXVisualSupportAgent scene without killing MenuBarAgent.
+    // Trigger live `isAllowed: true -> false` transition when requested or when AX sees
+    // the fallback icon on screen, so MenuBarAgent unregisters the scene without killall.
     BOOL axIconVisible = is_ax_visual_support_icon_visible();
-    BOOL shouldFlip = axIconVisible || (allowLiveFlip && (changed || [reason isEqualToString:@"startup"] || [reason isEqualToString:@"wake"]));
+    BOOL shouldFlip = axIconVisible || allowLiveFlip;
     if (!shouldFlip) {
         self.allowlistRestartEscalations = 0;
         return;
@@ -1076,13 +1204,13 @@ struct NoLiveDaemonConfig {
             if (!strongSelf || !strongSelf.running) return;
             if (strongSelf.hideMenubar) {
                 if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
-                    [strongSelf scheduleAllowlistCheckAfter:1.5 reason:@"wake"];
+                    [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"wake" allowLiveFlip:YES];
                 } else if ([note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
                     NSRunningApplication *launched = note.userInfo[NSWorkspaceApplicationKey];
                     NSString *bid = launched.bundleIdentifier;
                     if ([bid isEqualToString:@"com.apple.MenuBarAgent"] ||
                         (bid && [strongSelf.excludedBundles containsObject:bid])) {
-                        [strongSelf scheduleAllowlistCheckAfter:1.2 reason:@"appLaunch"];
+                        [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"appLaunch" allowLiveFlip:YES];
                     }
                 }
             }
@@ -1149,7 +1277,12 @@ bool nolive_live_activity_set_hidden(const char *client_id, bool hidden) {
         if (!api.set_hidden) return false;
         NSString *s = [NSString stringWithUTF8String:client_id];
         if (!s) return false;
-        return api.set_hidden((__bridge CFStringRef)s, hidden);
+        NSURL *scoped = activate_stored_universalaccess_bookmark();
+        bool ok = api.set_hidden((__bridge CFStringRef)s, hidden);
+        if (scoped) {
+            [scoped stopAccessingSecurityScopedResource];
+        }
+        return ok;
     }
 }
 
@@ -1173,6 +1306,17 @@ void nolive_enumerate_clients(NoLiveClientCallback cb, void *ctx) {
     }
 }
 
+bool nolive_universalaccess_writable(void) {
+    @autoreleasepool {
+        NSURL *scoped = activate_stored_universalaccess_bookmark();
+        BOOL writable = universalaccess_writable_silent();
+        if (scoped) {
+            [scoped stopAccessingSecurityScopedResource];
+        }
+        return writable ? true : false;
+    }
+}
+
 bool nolive_controlcenter_access_granted(void) {
     @autoreleasepool {
         NSURL *scoped = activate_stored_controlcenter_bookmark();
@@ -1184,11 +1328,13 @@ bool nolive_controlcenter_access_granted(void) {
     }
 }
 
-bool nolive_request_controlcenter_access(void) {
+bool nolive_request_required_access(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        return request_controlcenter_access_via_ui() ? true : false;
+        BOOL uaOK = request_universalaccess_write_via_ui();
+        BOOL ccOK = request_controlcenter_access_via_ui();
+        return (uaOK && ccOK) ? true : false;
     }
 }
 

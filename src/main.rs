@@ -240,6 +240,7 @@ EXAMPLES:
         let macos = bridge::macos_version();
         let bundle_id = bridge::bundle_identifier();
         let live_api = bridge::live_activity_api_available();
+        let ua_writable = bridge::is_universalaccess_writable();
         let cc_access = bridge::is_controlcenter_access_granted();
         let allowlist_applied = if cc_access {
             bridge::is_allowlist_disallowed(DEFAULT_EXCLUDED_BUNDLE_ID).unwrap_or(false)
@@ -261,11 +262,12 @@ EXAMPLES:
                 ));
             }
             println!(
-                r#"{{"version":{},"macos":{},"bundle_id":{},"live_activity_api":{},"controlcenter_access":{},"allowlist_applied":{},"launchagent_installed":{},"launchagent_running":{},"clients":[{}]}}"#,
+                r#"{{"version":{},"macos":{},"bundle_id":{},"live_activity_api":{},"live_activity_writable":{},"controlcenter_access":{},"allowlist_applied":{},"launchagent_installed":{},"launchagent_running":{},"clients":[{}]}}"#,
                 json_escape(VERSION),
                 json_escape(&macos),
                 json_escape(&bundle_id),
                 live_api,
+                ua_writable,
                 cc_access,
                 allowlist_applied,
                 agent_installed,
@@ -287,7 +289,13 @@ EXAMPLES:
         );
         println!(
             "  Live Activity:   {}",
-            if live_api { "available" } else { "unavailable" }
+            if !live_api {
+                "unavailable"
+            } else if ua_writable {
+                "available (granted)"
+            } else {
+                "available (not granted — run `nolive grant`)"
+            }
         );
         println!(
             "  Control Center:  {}",
@@ -496,11 +504,11 @@ EXAMPLES:
                     && let Some(app_bundle) = find_installed_app_bundle()
                 {
                     println!(
-                        "Requesting Control Center preferences access via {}…",
+                        "Checking & requesting permissions via {}…",
                         app_bundle.display()
                     );
                     println!(
-                        "Click 'Allow' on macOS's App Data prompt (no Full Disk Access required)."
+                        "If prompted, approve the single-file/folder dialog(s) (no Full Disk Access required)."
                     );
                     match std::process::Command::new("/usr/bin/open")
                         .args([
@@ -515,18 +523,14 @@ EXAMPLES:
                     {
                         Ok(st) if st.success() => {
                             if launchagent::kickstart_if_loaded() {
-                                println!("Control Center access granted and applied.");
+                                println!("Done. Applied to running LaunchAgent (run `nolive status` to verify).");
                             } else {
-                                println!("Control Center access granted. Start the background agent with `nolive install`.");
+                                println!("Done. Start the background agent with `nolive install`.");
                             }
                             return 0;
                         }
                         Ok(_) => {
-                            eprintln!("Control Center preferences access was not granted.");
-                            eprintln!(
-                                "  If macOS did not prompt (previously denied), allow NoLive under:"
-                            );
-                            eprintln!("  System Settings → Privacy & Security → App Data.");
+                            eprintln!("Required preferences access was not fully granted.");
                             return 1;
                         }
                         Err(e) => {
@@ -535,11 +539,11 @@ EXAMPLES:
                         }
                     }
                 }
-                if bridge::request_controlcenter_access() {
-                    println!("Granted access to Control Center menu bar preferences.");
+                if bridge::request_required_access() {
+                    println!("Granted required preferences access.");
                     0
                 } else {
-                    eprintln!("Control Center preferences access was not granted.");
+                    eprintln!("Required preferences access was not fully granted.");
                     1
                 }
             }

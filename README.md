@@ -15,7 +15,7 @@ Self-contained, rootless, no Full Disk Access, no SIP changes, no screen-capture
 </p>
 
 - **Minimal intrusion, native everything:** Updates macOS's built-in Control Center allowlist via `CFPreferences` instead of locking down the menu bar or faking system UI—keeping Now Playing, Focus, Spotlight, VPN, Time Machine, Clock → Notification Center, and other Live Activities **100% native** and resilient across macOS updates.
-- **No Full Disk Access & no Accessibility:** Only uses macOS's narrow 1-click **App Data** grant (`nolive grant`)—no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
+- **No Full Disk Access & no Accessibility:** `nolive grant` uses scoped single-file/folder access (`com.apple.universalaccess.plist` + Control Center preferences)—no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
 - **Tiny & event-driven:** Single ~420 KB Rust + Objective-C++ binary (zero Xcode); reacts via Darwin notifications and `VNODE` watchers with zero polling subprocesses.
 - **Clean stop & uninstall:** Stop anytime with `nolive stop`, or restore macOS defaults cleanly with `nolive uninstall`.
 
@@ -35,7 +35,7 @@ nolive grant
 ```
 
 1. The installer places `/Applications/NoLive.app`, links the `nolive` CLI, and starts a background LaunchAgent so your menu bar stays clean across reboots.
-2. `nolive grant` triggers macOS's 1-click **App Data** prompt (*"NoLive would like to access data from other apps"* — **no Full Disk Access** required) and immediately applies the allowlist.
+2. `nolive grant` requests scoped access to `com.apple.universalaccess.plist` (to opt apps out of Live Activities) and Control Center's preferences (to hide the fallback icon)—**no Full Disk Access** required—and immediately applies both.
 
 <details>
 <summary>Build from source</summary>

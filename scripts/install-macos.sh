@@ -239,7 +239,7 @@ do_install() {
   echo ""
   "$APP_BIN" status
   echo ""
-  echo "Done! Run \`nolive grant\` and click Allow on macOS's App Data prompt (no Full Disk Access required)."
+  echo "Done! Run \`nolive grant\` and approve the scoped preferences prompt(s) (no Full Disk Access required)."
 }
 
 do_uninstall() {
