@@ -11,8 +11,6 @@ pub struct DetectedClient {
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    pub hide_menubar: bool,
-    pub auto_hide_live_activity: bool,
     pub verbose: bool,
     pub excluded_bundles: Vec<String>,
 }
@@ -20,8 +18,6 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            hide_menubar: true,
-            auto_hide_live_activity: true,
             verbose: false,
             excluded_bundles: vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()],
         }
@@ -30,8 +26,6 @@ impl Default for DaemonConfig {
 
 #[repr(C)]
 struct RawDaemonConfig {
-    hide_menubar: bool,
-    auto_hide_live_activity: bool,
     verbose: bool,
     excluded_bundles: *const *const c_char,
     excluded_bundles_len: usize,
@@ -218,8 +212,6 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
     let excluded_ptrs: Vec<*const c_char> = excluded_c.iter().map(|s| s.as_ptr()).collect();
 
     let raw = RawDaemonConfig {
-        hide_menubar: cfg.hide_menubar,
-        auto_hide_live_activity: cfg.auto_hide_live_activity,
         verbose: cfg.verbose,
         excluded_bundles: excluded_ptrs.as_ptr(),
         excluded_bundles_len: excluded_ptrs.len(),

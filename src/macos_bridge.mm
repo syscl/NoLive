@@ -654,16 +654,12 @@ static void restart_menubar_agent_async() {
 // ---------------------------------------------------------------------------
 
 struct NoLiveDaemonConfig {
-    bool hide_menubar;
-    bool auto_hide_live_activity;
     bool verbose;
     const char *const *excluded_bundles;
     size_t excluded_bundles_len;
 };
 
 @interface NoLiveDaemonController : NSObject <NSApplicationDelegate>
-@property (nonatomic, assign) BOOL hideMenubar;
-@property (nonatomic, assign) BOOL autoHideLiveActivity;
 @property (nonatomic, assign) BOOL verbose;
 @property (nonatomic, copy) NSSet<NSString *> *excludedBundles;
 @property (nonatomic, assign) BOOL running;
@@ -706,8 +702,6 @@ struct NoLiveDaemonConfig {
     self = [super init];
     if (!self) return nil;
 
-    _hideMenubar = cfg->hide_menubar ? YES : NO;
-    _autoHideLiveActivity = cfg->auto_hide_live_activity ? YES : NO;
     _verbose = cfg->verbose ? YES : NO;
 
     NSMutableSet<NSString *> *excluded = [NSMutableSet set];
@@ -742,29 +736,20 @@ struct NoLiveDaemonConfig {
     (void)notification;
     self.running = YES;
     [self installSignalHandlers];
+    [self installWorkspaceObservers];
 
-    if (self.hideMenubar || self.autoHideLiveActivity) {
-        [self installWorkspaceObservers];
+    if (lib_accessibility_api().get_hidden && lib_accessibility_api().set_hidden) {
+        self.universalAccessScopedURL = activate_stored_universalaccess_bookmark();
+        [self sweepLiveActivitiesWithReason:@"startup"];
+        [self installLiveActivityWatchers];
+    } else {
+        [self logError:@"libAccessibility private Live Activity API is unavailable on this macOS version."];
     }
 
-    if (self.autoHideLiveActivity) {
-        if (lib_accessibility_api().get_hidden && lib_accessibility_api().set_hidden) {
-            self.universalAccessScopedURL = activate_stored_universalaccess_bookmark();
-            [self sweepLiveActivitiesWithReason:@"startup"];
-            [self installLiveActivityWatchers];
-        } else {
-            [self logError:@"libAccessibility private Live Activity API is unavailable on this macOS version."];
-        }
-    }
-
-    if (self.hideMenubar) {
-        [self startAllowlistMode];
-    }
+    [self startAllowlistMode];
 
     if (self.verbose) {
-        [self logInfo:[NSString stringWithFormat:@"daemon active (live_auto_hide=%d, hide_menubar=%d, ua_write=%d, cc_access=%d)",
-                       self.autoHideLiveActivity,
-                       self.hideMenubar,
+        [self logInfo:[NSString stringWithFormat:@"daemon active (ua_write=%d, cc_access=%d)",
                        universalaccess_writable_silent(),
                        controlcenter_access_granted_silent()]];
     }
@@ -885,7 +870,7 @@ struct NoLiveDaemonConfig {
         }
     }
 
-    if (hiddenNow > 0 && self.hideMenubar) {
+    if (hiddenNow > 0) {
         // AXVisualSupportAgent creates its fallback menu bar icon right after
         // Live Activities are dismissed; wait 2s for it to register, then flip live.
         [self scheduleAllowlistCheckAfter:2.0 reason:@"liveHidden" allowLiveFlip:YES];
@@ -926,9 +911,7 @@ struct NoLiveDaemonConfig {
                                      NoLiveDaemonController *strongSelf = weakSelf;
                                      if (strongSelf && strongSelf.running) {
                                          [strongSelf scheduleDebouncedLiveSweep:@"eventTapAdded"];
-                                         if (strongSelf.hideMenubar) {
-                                             [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"eventTapAdded" allowLiveFlip:NO];
-                                         }
+                                         [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"eventTapAdded" allowLiveFlip:NO];
                                      }
                                  }) == NOTIFY_STATUS_OK) {
         self.eventTapNotifyToken = token;
@@ -1104,7 +1087,7 @@ struct NoLiveDaemonConfig {
 }
 
 - (void)armAllowlistForUnlockWithReason:(NSString *)reason {
-    if (!self.running || !self.hideMenubar || self.allowlistFlipping || self.allowlistArmedForUnlock) {
+    if (!self.running || self.allowlistFlipping || self.allowlistArmedForUnlock) {
         return;
     }
     if (!controlcenter_access_granted_silent()) return;
@@ -1131,7 +1114,7 @@ struct NoLiveDaemonConfig {
 }
 
 - (void)ensureAllowlistAppliedWithReason:(NSString *)reason allowLiveFlip:(BOOL)allowLiveFlip {
-    if (!self.running || !self.hideMenubar) {
+    if (!self.running) {
         return;
     }
     if (self.allowlistFlipping) {
@@ -1290,12 +1273,8 @@ struct NoLiveDaemonConfig {
 
 - (void)handleSessionResumeWithReason:(NSString *)reason delay:(double)delay {
     if (!self.running) return;
-    if (self.hideMenubar) {
-        [self scheduleAllowlistCheckAfter:delay reason:reason allowLiveFlip:YES];
-    }
-    if (self.autoHideLiveActivity) {
-        [self scheduleDebouncedLiveSweep:reason];
-    }
+    [self scheduleAllowlistCheckAfter:delay reason:reason allowLiveFlip:YES];
+    [self scheduleDebouncedLiveSweep:reason];
 }
 
 - (void)installWorkspaceObservers {
@@ -1329,17 +1308,13 @@ struct NoLiveDaemonConfig {
                     [strongSelf handleSessionResumeWithReason:@"sessionActive" delay:0.6];
                 }
             } else if ([note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
-                if (strongSelf.hideMenubar) {
-                    NSRunningApplication *launched = note.userInfo[NSWorkspaceApplicationKey];
-                    NSString *bid = launched.bundleIdentifier;
-                    if ([bid isEqualToString:@"com.apple.MenuBarAgent"] ||
-                        (bid && [strongSelf.excludedBundles containsObject:bid])) {
-                        [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"appLaunch" allowLiveFlip:YES];
-                    }
+                NSRunningApplication *launched = note.userInfo[NSWorkspaceApplicationKey];
+                NSString *bid = launched.bundleIdentifier;
+                if ([bid isEqualToString:@"com.apple.MenuBarAgent"] ||
+                    (bid && [strongSelf.excludedBundles containsObject:bid])) {
+                    [strongSelf scheduleAllowlistCheckAfter:2.0 reason:@"appLaunch" allowLiveFlip:YES];
                 }
-                if (strongSelf.autoHideLiveActivity) {
-                    [strongSelf scheduleDebouncedLiveSweep:@"appLaunch"];
-                }
+                [strongSelf scheduleDebouncedLiveSweep:@"appLaunch"];
             }
         }];
         [self.workspaceObservers addObject:obs];

@@ -38,8 +38,6 @@ mod cli {
             clients: Vec<String>,
         },
         Daemon {
-            hide_menubar: bool,
-            auto_hide_live_activity: bool,
             verbose: bool,
             excluded_bundles: Vec<String>,
         },
@@ -77,8 +75,6 @@ COMMANDS:
     daemon [OPTIONS]          Run background agent in the foreground
 
 DAEMON OPTIONS:
-    --live-only               Only auto-hide Live Activities (do not hide menu bar icon)
-    --menubar-only            Only hide fallback menu bar icon (do not auto-hide Live Activities)
     --exclude <BUNDLE_ID>     Hide an additional menu bar bundle ID (repeatable)
     --verbose                 Print daemon events to stderr
 
@@ -93,29 +89,17 @@ EXAMPLES:
     }
 
     struct ParsedDaemonFlags {
-        hide_menubar: bool,
-        auto_hide_live_activity: bool,
         verbose: bool,
         excluded_bundles: Vec<String>,
     }
 
     fn parse_daemon_flags(args: &[String]) -> Result<ParsedDaemonFlags, String> {
-        let mut hide_menubar = true;
-        let mut auto_hide_live_activity = true;
         let mut verbose = false;
         let mut excluded_bundles = vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()];
 
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
-                "--live-only" => {
-                    hide_menubar = false;
-                    auto_hide_live_activity = true;
-                }
-                "--menubar-only" => {
-                    hide_menubar = true;
-                    auto_hide_live_activity = false;
-                }
                 "--verbose" | "-v" => {
                     verbose = true;
                 }
@@ -136,8 +120,6 @@ EXAMPLES:
         }
 
         Ok(ParsedDaemonFlags {
-            hide_menubar,
-            auto_hide_live_activity,
             verbose,
             excluded_bundles,
         })
@@ -171,8 +153,6 @@ EXAMPLES:
             "daemon" => {
                 let f = parse_daemon_flags(rest)?;
                 Ok(Command::Daemon {
-                    hide_menubar: f.hide_menubar,
-                    auto_hide_live_activity: f.auto_hide_live_activity,
                     verbose: f.verbose,
                     excluded_bundles: f.excluded_bundles,
                 })
@@ -438,6 +418,10 @@ EXAMPLES:
             }
         }
 
+        if !hidden && !mutated.is_empty() && launchagent::is_loaded() {
+            println!("Note: LaunchAgent is running and will re-hide Live Activities automatically. Run `nolive stop` first to keep them visible.");
+        }
+
         if had_failure { 1 } else { 0 }
     }
 
@@ -486,14 +470,10 @@ EXAMPLES:
             Command::Hide { clients } => cmd_set_live_activity(&clients, true),
             Command::Show { clients } => cmd_set_live_activity(&clients, false),
             Command::Daemon {
-                hide_menubar,
-                auto_hide_live_activity,
                 verbose,
                 excluded_bundles,
             } => {
                 let cfg = DaemonConfig {
-                    hide_menubar,
-                    auto_hide_live_activity,
                     verbose,
                     excluded_bundles,
                 };
@@ -699,8 +679,6 @@ EXAMPLES:
             assert_eq!(
                 parse_args(&s(&["daemon"])).unwrap(),
                 Command::Daemon {
-                    hide_menubar: true,
-                    auto_hide_live_activity: true,
                     verbose: false,
                     excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID]),
                 }
@@ -715,23 +693,13 @@ EXAMPLES:
                 ]))
                 .unwrap(),
                 Command::Daemon {
-                    hide_menubar: true,
-                    auto_hide_live_activity: true,
                     verbose: true,
                     excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID, "com.example.extra"]),
                 }
             );
 
-            assert_eq!(
-                parse_args(&s(&["daemon", "--live-only"])).unwrap(),
-                Command::Daemon {
-                    hide_menubar: false,
-                    auto_hide_live_activity: true,
-                    verbose: false,
-                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID]),
-                }
-            );
-
+            assert!(parse_args(&s(&["daemon", "--live-only"])).is_err());
+            assert!(parse_args(&s(&["daemon", "--menubar-only"])).is_err());
             assert!(parse_args(&s(&["daemon", "--unknown"])).is_err());
         }
 
