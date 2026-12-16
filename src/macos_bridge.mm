@@ -633,6 +633,13 @@ static BOOL is_ax_visual_support_icon_visible() {
     return visible;
 }
 
+static BOOL is_screen_currently_locked() {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session isKindOfClass:[NSDictionary class]]) return NO;
+    id locked = session[@"CGSSessionScreenIsLocked"];
+    return [locked isKindOfClass:[NSNumber class]] && ((NSNumber *)locked).boolValue;
+}
+
 static void restart_menubar_agent_async() {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/killall"];
@@ -669,6 +676,7 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, strong, nullable) dispatch_source_t allowlistCheckTimer;
 @property (nonatomic, assign) BOOL allowlistFlipping;
 @property (nonatomic, assign) BOOL allowlistFlipPendingAfterCurrent;
+@property (nonatomic, assign) BOOL allowlistArmedForUnlock;
 @property (nonatomic, assign) BOOL allowlistSelfWrite;
 @property (nonatomic, assign) BOOL loggedAllowlistDenied;
 @property (nonatomic, assign) uint64_t allowlistSessionID;
@@ -685,6 +693,7 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, strong) NSMutableArray<id> *workspaceObservers;
 @property (nonatomic, strong) NSMutableArray<id> *distributedObservers;
 @property (nonatomic, assign) int eventTapNotifyToken;
+@property (nonatomic, assign) int screenLockNotifyToken;
 @property (nonatomic, assign) int screenUnlockNotifyToken;
 @property (nonatomic, strong, nullable) dispatch_source_t liveSweepTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t sigintSource;
@@ -712,6 +721,7 @@ struct NoLiveDaemonConfig {
     _workspaceObservers = [NSMutableArray array];
     _distributedObservers = [NSMutableArray array];
     _eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
+    _screenLockNotifyToken = NOTIFY_TOKEN_INVALID;
     _screenUnlockNotifyToken = NOTIFY_TOKEN_INVALID;
     return self;
 }
@@ -783,6 +793,10 @@ struct NoLiveDaemonConfig {
     if (self.eventTapNotifyToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(self.eventTapNotifyToken);
         self.eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (self.screenLockNotifyToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(self.screenLockNotifyToken);
+        self.screenLockNotifyToken = NOTIFY_TOKEN_INVALID;
     }
     if (self.screenUnlockNotifyToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(self.screenUnlockNotifyToken);
@@ -953,6 +967,18 @@ struct NoLiveDaemonConfig {
     self.allowlistFlipScheduleGen += 1;
     self.allowlistFlipping = NO;
     self.allowlistFlipPendingAfterCurrent = NO;
+    if (self.allowlistArmedForUnlock) {
+        self.allowlistArmedForUnlock = NO;
+        if (controlcenter_access_granted_silent()) {
+            NSArray<NSString *> *targets = [self.excludedBundles.allObjects sortedArrayUsingSelector:@selector(compare:)];
+            NSData *cur = read_tracked_apps_pref_data();
+            BOOL changed = NO;
+            NSData *disallowData = tracked_apps_mutate_data(cur, targets, TrackedAppsOp::Disallow, &changed);
+            if (disallowData && changed) {
+                write_tracked_apps_pref_data(disallowData);
+            }
+        }
+    }
     if (self.allowlistCheckTimer) {
         dispatch_source_cancel(self.allowlistCheckTimer);
         self.allowlistCheckTimer = nil;
@@ -1008,7 +1034,8 @@ struct NoLiveDaemonConfig {
         dispatch_get_main_queue());
     dispatch_source_set_event_handler(src, ^{
         NoLiveDaemonController *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.running || strongSelf.allowlistSelfWrite || strongSelf.allowlistFlipping) {
+        if (!strongSelf || !strongSelf.running || strongSelf.allowlistSelfWrite ||
+            strongSelf.allowlistFlipping || strongSelf.allowlistArmedForUnlock) {
             return;
         }
         if ([strongSelf controlCenterPlistStatChanged]) {
@@ -1035,7 +1062,7 @@ struct NoLiveDaemonConfig {
                               5 * NSEC_PER_SEC);
     dispatch_source_set_event_handler(timer, ^{
         NoLiveDaemonController *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.running) return;
+        if (!strongSelf || !strongSelf.running || strongSelf.allowlistArmedForUnlock) return;
         if (!strongSelf.controlCenterScopedURL && !controlcenter_access_granted_silent()) {
             strongSelf.controlCenterScopedURL = activate_stored_controlcenter_bookmark();
         }
@@ -1076,6 +1103,33 @@ struct NoLiveDaemonConfig {
     });
 }
 
+- (void)armAllowlistForUnlockWithReason:(NSString *)reason {
+    if (!self.running || !self.hideMenubar || self.allowlistFlipping || self.allowlistArmedForUnlock) {
+        return;
+    }
+    if (!controlcenter_access_granted_silent()) return;
+
+    NSArray<NSString *> *targets = [self.excludedBundles.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    if (targets.count == 0) return;
+
+    // Pre-arm isAllowed=true while the screen is locked so on unlock we only need
+    // a single isAllowed=false write (eliminating the true->false dwell delay).
+    NSData *cur = read_tracked_apps_pref_data();
+    BOOL changed = NO;
+    NSData *allowData = tracked_apps_mutate_data(cur, targets, TrackedAppsOp::Allow, &changed);
+    if (!allowData) return;
+
+    self.allowlistSelfWrite = YES;
+    BOOL ok = changed ? write_tracked_apps_pref_data(allowData) : YES;
+    [self recordControlCenterPlistStat];
+    self.allowlistSelfWrite = NO;
+
+    if (ok) {
+        self.allowlistArmedForUnlock = YES;
+        [self logInfo:[NSString stringWithFormat:@"pre-armed allowlist (isAllowed=true) for fast unlock [%@]", reason]];
+    }
+}
+
 - (void)ensureAllowlistAppliedWithReason:(NSString *)reason allowLiveFlip:(BOOL)allowLiveFlip {
     if (!self.running || !self.hideMenubar) {
         return;
@@ -1103,6 +1157,9 @@ struct NoLiveDaemonConfig {
     NSArray<NSString *> *targets = [self.excludedBundles.allObjects sortedArrayUsingSelector:@selector(compare:)];
     if (targets.count == 0) return;
 
+    BOOL wasPreArmed = self.allowlistArmedForUnlock;
+    self.allowlistArmedForUnlock = NO;
+
     NSData *existing = read_tracked_apps_pref_data();
     BOOL changed = NO;
     NSData *updated = tracked_apps_mutate_data(existing, targets, TrackedAppsOp::Disallow, &changed);
@@ -1126,6 +1183,13 @@ struct NoLiveDaemonConfig {
         }
         [self logInfo:[NSString stringWithFormat:@"updated Control Center allowlist (%lu bundle(s) disallowed) [%@]",
                        (unsigned long)targets.count, reason]];
+
+        // If we pre-armed isAllowed=true on screen lock, writing isAllowed=false
+        // right now IS the live true->false transition—no extra dwell needed!
+        if (wasPreArmed) {
+            self.lastAllowlistFlipTime = [[NSDate date] timeIntervalSinceReferenceDate];
+            return;
+        }
     } else {
         [self recordControlCenterPlistStat];
     }
@@ -1140,7 +1204,7 @@ struct NoLiveDaemonConfig {
     }
 
     double now = [[NSDate date] timeIntervalSinceReferenceDate];
-    double cooldown = allowLiveFlip ? 3.0 : 8.0;
+    double cooldown = allowLiveFlip ? 2.0 : 8.0;
     if (now - self.lastAllowlistFlipTime < cooldown) {
         return;
     }
@@ -1174,7 +1238,7 @@ struct NoLiveDaemonConfig {
     [self logInfo:[NSString stringWithFormat:@"performing live allowlist transition (true -> false) [%@]", reason]];
 
     __weak NoLiveDaemonController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         NoLiveDaemonController *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.running || strongSelf.allowlistSessionID != sid) return;
@@ -1253,11 +1317,17 @@ struct NoLiveDaemonConfig {
             NoLiveDaemonController *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.running) return;
             if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
-                [strongSelf handleSessionResumeWithReason:@"wake" delay:1.5];
+                if (!is_screen_currently_locked()) {
+                    [strongSelf handleSessionResumeWithReason:@"wake" delay:1.0];
+                }
             } else if ([note.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
-                [strongSelf handleSessionResumeWithReason:@"screensWake" delay:1.2];
+                if (!is_screen_currently_locked()) {
+                    [strongSelf handleSessionResumeWithReason:@"screensWake" delay:0.6];
+                }
             } else if ([note.name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification]) {
-                [strongSelf handleSessionResumeWithReason:@"sessionActive" delay:1.2];
+                if (!is_screen_currently_locked()) {
+                    [strongSelf handleSessionResumeWithReason:@"sessionActive" delay:0.6];
+                }
             } else if ([note.name isEqualToString:NSWorkspaceDidLaunchApplicationNotification]) {
                 if (strongSelf.hideMenubar) {
                     NSRunningApplication *launched = note.userInfo[NSWorkspaceApplicationKey];
@@ -1275,9 +1345,35 @@ struct NoLiveDaemonConfig {
         [self.workspaceObservers addObject:obs];
     }
 
-    // Screen lock/unlock does not post NSWorkspaceDidWakeNotification; observe both
-    // the DistributedNotification and loginwindow's Darwin notification.
+    // Screen lock/unlock does not post NSWorkspaceDidWakeNotification; pre-arm
+    // isAllowed=true on lock so unlock only needs a single fast isAllowed=false write.
     NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+    id lockObs = [dnc addObserverForName:@"com.apple.screenIsLocked"
+                                  object:nil
+                                   queue:[NSOperationQueue mainQueue]
+                              usingBlock:^(NSNotification *note) {
+        (void)note;
+        NoLiveDaemonController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.running) {
+            [strongSelf armAllowlistForUnlockWithReason:@"screenLocked"];
+        }
+    }];
+    [self.distributedObservers addObject:lockObs];
+
+    int lockToken = NOTIFY_TOKEN_INVALID;
+    if (notify_register_dispatch("com.apple.sessionagent.screenIsLocked",
+                                 &lockToken,
+                                 dispatch_get_main_queue(),
+                                 ^(int t) {
+                                     (void)t;
+                                     NoLiveDaemonController *strongSelf = weakSelf;
+                                     if (strongSelf && strongSelf.running) {
+                                         [strongSelf armAllowlistForUnlockWithReason:@"screenLocked"];
+                                     }
+                                 }) == NOTIFY_STATUS_OK) {
+        self.screenLockNotifyToken = lockToken;
+    }
+
     id unlockObs = [dnc addObserverForName:@"com.apple.screenIsUnlocked"
                                     object:nil
                                      queue:[NSOperationQueue mainQueue]
@@ -1285,7 +1381,7 @@ struct NoLiveDaemonConfig {
         (void)note;
         NoLiveDaemonController *strongSelf = weakSelf;
         if (strongSelf && strongSelf.running) {
-            [strongSelf handleSessionResumeWithReason:@"screenUnlocked" delay:1.0];
+            [strongSelf handleSessionResumeWithReason:@"screenUnlocked" delay:0.4];
         }
     }];
     [self.distributedObservers addObject:unlockObs];
@@ -1298,7 +1394,7 @@ struct NoLiveDaemonConfig {
                                      (void)t;
                                      NoLiveDaemonController *strongSelf = weakSelf;
                                      if (strongSelf && strongSelf.running) {
-                                         [strongSelf handleSessionResumeWithReason:@"screenUnlocked" delay:1.0];
+                                         [strongSelf handleSessionResumeWithReason:@"screenUnlocked" delay:0.4];
                                      }
                                  }) == NOTIFY_STATUS_OK) {
         self.screenUnlockNotifyToken = unlockToken;
