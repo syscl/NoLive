@@ -16,8 +16,14 @@ Self-contained, rootless, no SIP changes. No screen capture overlays.
 
 - **Native hiding, zero overlays:** Removes both the Protection Override Live Activity pill and its permanent fallback icon with clean menu bar reflow. No Screen Recording, no `sudo`(rootless), no SIP changes.
 - **Focus & Do Not Disturb stay visible (`--focus`):** Standard macOS 27 menu bar hiding quietly strips Focus / Do Not Disturb from the bar; NoLive brings your active Focus icon back automatically (and hides it when off) using single-folder read access to `~/Library/DoNotDisturb/DB`, no Full Disk Access required.
-- **Audio-aware Now Playing (`--now-playing`):** Appears automatically via CoreAudio only while sound is playing and vanishes when silent.
-- **Tiny & self-contained:** Single ~450 KB Rust + Objective-C++ binary (zero Xcode), automatic suppression for newly launched apps, and Clock → Notification Center passthrough.
+- **Native Now Playing progress popover (`--now-playing`):** Auto-shows a clean play icon while media is playing and opens a built-in native popover with album artwork, track title/artist, play/pause/skip controls, and a scrubbable progress bar—zero permissions and zero menu bar flicker.
+- **Tiny & self-contained:** Single ~530 KB Rust + Objective-C++ binary (zero Xcode), automatic suppression for newly launched apps, and Clock → Notification Center passthrough.
+
+<p align="center">
+  <img src="assets/now_playing.png" alt="NoLive native macOS 27 Now Playing popover" width="420">
+  <br>
+  <sub>Built-in native Liquid Glass Now Playing popover (<code>--now-playing</code>) — artwork, scrubbable progress bar, and transport controls with zero extra permissions.</sub>
+</p>
 
 ---
 
@@ -80,7 +86,7 @@ bash scripts/install-macos.sh uninstall
 Pass extra flags to `nolive daemon` or `nolive install`:
 
 - `--focus` — Show the active Focus Mode / Do Not Disturb icon in the menu bar (auto-hides when Focus is off; uses folder-only read access to `~/Library/DoNotDisturb/DB` via `nolive grant-focus`, no Full Disk Access required)
-- `--now-playing` — Show a native play icon (`play.circle`) only while audio is playing (auto-hides when silent), expanding Apple's native Now Playing Live Activity scrubber on click
+- `--now-playing` — Show a native play icon (`play.circle`) only while media is playing (auto-hides when idle) and open NoLive's built-in progress bar popover (artwork, title/artist, scrubbable slider, play/pause/skip) with zero permissions and zero Live Activity flash
 - `--live-only` — Only auto-hide Live Activities (do not hide the fallback menu bar icon)
 - `--menubar-only` — Only hide the fallback menu bar icon (do not auto-hide new Live Activities)
 - `--exclude <BUNDLE_ID>` — Hide an additional app's menu bar icon (repeatable)

@@ -1,10 +1,10 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
-#import <CoreAudio/CoreAudio.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -307,95 +307,6 @@ static NSArray<NSValue *> *menu_bar_clock_frames(AXError * _Nullable outRootErr)
     return frames;
 }
 
-static NSSet<NSNumber *> *snapshot_popover_window_numbers() {
-    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
-    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
-        NSString *bid = app.bundleIdentifier;
-        if ([bid isEqualToString:@"com.apple.controlcenter"] ||
-            [bid isEqualToString:@"com.apple.MediaRemoteUIService"] ||
-            [bid isEqualToString:@"com.apple.MenuBarAgent"]) {
-            [pids addObject:@(app.processIdentifier)];
-        }
-    }
-    if (pids.count == 0) return [NSSet set];
-
-    NSArray *windows = CFBridgingRelease(
-        CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
-    if (![windows isKindOfClass:[NSArray class]]) return [NSSet set];
-
-    NSMutableSet<NSNumber *> *ids = [NSMutableSet set];
-    for (id obj in windows) {
-        if (![obj isKindOfClass:[NSDictionary class]]) continue;
-        NSDictionary *info = (NSDictionary *)obj;
-        NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
-        if (!pidNum || ![pids containsObject:pidNum]) continue;
-        NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
-        if (alpha && alpha.doubleValue <= 0.01) continue;
-        NSDictionary *bounds = info[(__bridge NSString *)kCGWindowBounds];
-        NSNumber *width = bounds[@"Width"];
-        NSNumber *height = bounds[@"Height"];
-        if (!width || !height) continue;
-        if (width.doubleValue >= 120.0 && height.doubleValue >= 80.0) {
-            NSNumber *winNum = info[(__bridge NSString *)kCGWindowNumber];
-            if (winNum) [ids addObject:winNum];
-        }
-    }
-    return ids;
-}
-
-static NSArray<NSNumber *> *enumerate_audio_output_devices() {
-    AudioObjectPropertyAddress devicesAddr = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain,
-    };
-    UInt32 dataSize = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devicesAddr, 0, nullptr, &dataSize) != noErr ||
-        dataSize < sizeof(AudioDeviceID)) {
-        return @[];
-    }
-
-    UInt32 count = dataSize / sizeof(AudioDeviceID);
-    NSMutableData *buf = [NSMutableData dataWithLength:dataSize];
-    AudioDeviceID *devs = static_cast<AudioDeviceID *>(buf.mutableBytes);
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devicesAddr, 0, nullptr, &dataSize, devs) != noErr) {
-        return @[];
-    }
-
-    AudioObjectPropertyAddress streamsAddr = {
-        kAudioDevicePropertyStreams,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain,
-    };
-    NSMutableArray<NSNumber *> *outDevices = [NSMutableArray array];
-    for (UInt32 i = 0; i < count; ++i) {
-        UInt32 streamSize = 0;
-        if (AudioObjectGetPropertyDataSize(devs[i], &streamsAddr, 0, nullptr, &streamSize) == noErr &&
-            streamSize > 0) {
-            [outDevices addObject:@(devs[i])];
-        }
-    }
-    return outDevices;
-}
-
-static BOOL is_any_audio_output_running() {
-    AudioObjectPropertyAddress runningAddr = {
-        kAudioDevicePropertyDeviceIsRunningSomewhere,
-        kAudioObjectPropertyScopeOutput,
-        kAudioObjectPropertyElementMain,
-    };
-    for (NSNumber *devNum in enumerate_audio_output_devices()) {
-        AudioDeviceID devID = static_cast<AudioDeviceID>(devNum.unsignedIntValue);
-        UInt32 running = 0;
-        UInt32 sz = sizeof(running);
-        if (AudioObjectGetPropertyData(devID, &runningAddr, 0, nullptr, &sz, &running) == noErr &&
-            running != 0) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
 static NSString *const kFocusBookmarkDefaultsKey = @"NoLiveFocusDatabaseBookmark";
 
 enum class NoLiveFocusStatus : int32_t {
@@ -601,264 +512,348 @@ static NoLiveFocusSnapshot read_current_focus_snapshot() {
     return parse_focus_db_data(cfgData, assertData);
 }
 
-static NSString * _Nullable copy_ax_string_attr(AXUIElementRef element, CFStringRef attr) {
-    CFTypeRef val = nullptr;
-    if (AXUIElementCopyAttributeValue(element, attr, &val) == kAXErrorSuccess && val) {
-        id obj = CFBridgingRelease(val);
-        if ([obj isKindOfClass:[NSString class]]) {
-            return (NSString *)obj;
-        }
-    }
-    return nil;
+static NSImage * _Nullable center_cropped_square_image(NSImage *src, CGFloat targetSide) {
+    if (!src) return nil;
+    CGImageRef cg = [src CGImageForProposedRect:nil context:nil hints:nil];
+    if (!cg) return src;
+    size_t pw = CGImageGetWidth(cg);
+    size_t ph = CGImageGetHeight(cg);
+    if (pw == 0 || ph == 0) return src;
+
+    size_t cropSide = (pw < ph) ? pw : ph;
+    CGRect cropRect = CGRectMake(static_cast<CGFloat>((pw - cropSide) / 2),
+                                 static_cast<CGFloat>((ph - cropSide) / 2),
+                                 static_cast<CGFloat>(cropSide),
+                                 static_cast<CGFloat>(cropSide));
+    CGImageRef cropped = CGImageCreateWithImageInRect(cg, cropRect);
+    if (!cropped) return src;
+
+    NSImage *out = [[NSImage alloc] initWithCGImage:cropped size:NSMakeSize(targetSide, targetSide)];
+    CGImageRelease(cropped);
+    return out;
 }
 
-static NSArray<NSString *> *copy_ax_action_names(AXUIElementRef element) {
-    CFArrayRef names = nullptr;
-    if (AXUIElementCopyActionNames(element, &names) == kAXErrorSuccess && names) {
-        id obj = CFBridgingRelease(names);
-        if ([obj isKindOfClass:[NSArray class]]) {
-            return (NSArray<NSString *> *)obj;
-        }
+static NSString *format_media_time(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    long total = static_cast<long>(seconds + 0.5);
+    long hrs = total / 3600;
+    long mins = (total % 3600) / 60;
+    long secs = total % 60;
+    if (hrs > 0) {
+        return [NSString stringWithFormat:@"%ld:%02ld:%02ld", hrs, mins, secs];
     }
-    return @[];
+    return [NSString stringWithFormat:@"%ld:%02ld", mins, secs];
 }
 
-static BOOL get_ax_element_frame(AXUIElementRef element, CGRect *outFrame) {
-    CFTypeRef posVal = nullptr;
-    CFTypeRef sizeVal = nullptr;
-    AXError posErr = AXUIElementCopyAttributeValue(element, kAXPositionAttribute, &posVal);
-    AXError sizeErr = AXUIElementCopyAttributeValue(element, kAXSizeAttribute, &sizeVal);
-    BOOL ok = NO;
-    if (posErr == kAXErrorSuccess && sizeErr == kAXErrorSuccess && posVal && sizeVal) {
-        CGPoint pt = CGPointZero;
-        CGSize sz = CGSizeZero;
-        if (CFGetTypeID(posVal) == AXValueGetTypeID() &&
-            CFGetTypeID(sizeVal) == AXValueGetTypeID() &&
-            AXValueGetValue(static_cast<AXValueRef>(posVal), kAXValueTypeCGPoint, &pt) &&
-            AXValueGetValue(static_cast<AXValueRef>(sizeVal), kAXValueTypeCGSize, &sz) &&
-            sz.width > 0 && sz.height > 0) {
-            if (outFrame) {
-                *outFrame = CGRectMake(pt.x, pt.y, sz.width, sz.height);
-            }
-            ok = YES;
+// ---------------------------------------------------------------------------
+// Native Now Playing Popover Controller (Zero Permissions, Zero Assertion Lift)
+// ---------------------------------------------------------------------------
+
+@interface NoLiveNowPlayingPopoverController : NSViewController
+@property (nonatomic, copy, nullable) void (^onTogglePlayPause)(void);
+@property (nonatomic, copy, nullable) void (^onPreviousTrack)(void);
+@property (nonatomic, copy, nullable) void (^onNextTrack)(void);
+@property (nonatomic, copy, nullable) void (^onSeekToSeconds)(double seconds);
+
+@property (nonatomic, strong) NSImageView *artworkView;
+@property (nonatomic, strong) NSTextField *titleLabel;
+@property (nonatomic, strong) NSTextField *subtitleLabel;
+@property (nonatomic, strong) NSTextField *elapsedLabel;
+@property (nonatomic, strong) NSTextField *durationLabel;
+@property (nonatomic, strong) NSSlider *progressSlider;
+@property (nonatomic, strong) NSButton *prevButton;
+@property (nonatomic, strong) NSButton *playPauseButton;
+@property (nonatomic, strong) NSButton *nextButton;
+
+@property (nonatomic, assign) BOOL hasTrack;
+@property (nonatomic, assign) BOOL playing;
+@property (nonatomic, assign) double duration;
+@property (nonatomic, assign) double elapsed;
+@property (nonatomic, assign) double rate;
+@property (nonatomic, assign) double snapshotTimestamp;
+@property (nonatomic, assign) BOOL isScrubbing;
+@property (nonatomic, strong, nullable) NSImage *artworkImage;
+@property (nonatomic, strong, nullable) dispatch_source_t tickTimer;
+
+- (void)applySnapshot:(NSDictionary *)snapshot;
+- (void)startLiveTicking;
+- (void)stopLiveTicking;
+@end
+
+@implementation NoLiveNowPlayingPopoverController
+
+- (void)loadView {
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 324, 140)];
+    self.view = root;
+
+    // 1. Rounded album artwork thumbnail (52x52)
+    NSImageView *art = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 74, 52, 52)];
+    art.wantsLayer = YES;
+    art.layer.cornerRadius = 8.0;
+    art.layer.masksToBounds = YES;
+    art.layer.backgroundColor = [[NSColor quaternaryLabelColor] CGColor];
+    art.imageScaling = NSImageScaleProportionallyUpOrDown;
+    art.imageAlignment = NSImageAlignCenter;
+    [root addSubview:art];
+    self.artworkView = art;
+
+    // 2. Title & subtitle labels
+    NSTextField *title = [NSTextField labelWithString:@"Nothing Playing"];
+    title.frame = NSMakeRect(78, 104, 232, 18);
+    title.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+    title.textColor = [NSColor labelColor];
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    title.usesSingleLineMode = YES;
+    [root addSubview:title];
+    self.titleLabel = title;
+
+    NSTextField *sub = [NSTextField labelWithString:@""];
+    sub.frame = NSMakeRect(78, 84, 232, 16);
+    sub.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+    sub.textColor = [NSColor secondaryLabelColor];
+    sub.lineBreakMode = NSLineBreakByTruncatingTail;
+    sub.usesSingleLineMode = YES;
+    [root addSubview:sub];
+    self.subtitleLabel = sub;
+
+    // 3. Progress row (elapsed + scrubbable NSSlider + duration)
+    NSTextField *elapsedLbl = [NSTextField labelWithString:@"0:00"];
+    elapsedLbl.frame = NSMakeRect(14, 48, 44, 14);
+    elapsedLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    elapsedLbl.textColor = [NSColor secondaryLabelColor];
+    elapsedLbl.alignment = NSTextAlignmentLeft;
+    [root addSubview:elapsedLbl];
+    self.elapsedLabel = elapsedLbl;
+
+    NSSlider *slider = [[NSSlider alloc] initWithFrame:NSMakeRect(60, 44, 204, 22)];
+    slider.minValue = 0.0;
+    slider.maxValue = 1.0;
+    slider.doubleValue = 0.0;
+    slider.continuous = YES;
+    slider.controlSize = NSControlSizeSmall;
+    slider.target = self;
+    slider.action = @selector(handleSliderChanged:);
+    [root addSubview:slider];
+    self.progressSlider = slider;
+
+    NSTextField *durLbl = [NSTextField labelWithString:@"0:00"];
+    durLbl.frame = NSMakeRect(266, 48, 44, 14);
+    durLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    durLbl.textColor = [NSColor secondaryLabelColor];
+    durLbl.alignment = NSTextAlignmentRight;
+    [root addSubview:durLbl];
+    self.durationLabel = durLbl;
+
+    // 4. Transport buttons (prev / play-pause / next)
+    auto makeBtn = ^NSButton *(NSRect frame, NSString *sym, CGFloat ptSize, SEL action, NSString *tip) {
+        NSButton *btn = [[NSButton alloc] initWithFrame:frame];
+        btn.bordered = NO;
+        btn.bezelStyle = NSBezelStyleInline;
+        btn.imagePosition = NSImageOnly;
+        btn.toolTip = tip;
+        btn.target = self;
+        btn.action = action;
+        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:tip];
+        if (img) {
+            NSImageSymbolConfiguration *cfg =
+                [NSImageSymbolConfiguration configurationWithPointSize:ptSize
+                                                                weight:NSFontWeightMedium];
+            img = [img imageWithSymbolConfiguration:cfg] ?: img;
+            [img setTemplate:YES];
+            btn.image = img;
         }
-    }
-    if (posVal) CFRelease(posVal);
-    if (sizeVal) CFRelease(sizeVal);
-    return ok;
-}
-
-static BOOL string_contains_ci(NSString * _Nullable haystack, NSString *needle) {
-    if (!haystack || haystack.length == 0) return NO;
-    return [haystack rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound;
-}
-
-static void walk_now_playing_candidates(AXUIElementRef element,
-                                        int depth,
-                                        int *visitedBudget,
-                                        NSMutableArray<NSDictionary *> *matches,
-                                        NSMutableArray<NSString *> * _Nullable debugDump,
-                                        NSMutableSet<NSString *> *seen) {
-    if (!element || depth > 12 || !visitedBudget || *visitedBudget <= 0) return;
-    *visitedBudget -= 1;
-
-    NSString *role = copy_ax_string_attr(element, kAXRoleAttribute);
-    NSString *ident = copy_ax_string_attr(element, CFSTR("AXIdentifier"));
-    NSString *subrole = copy_ax_string_attr(element, kAXSubroleAttribute);
-    NSString *desc = copy_ax_string_attr(element, kAXDescriptionAttribute);
-    NSString *title = copy_ax_string_attr(element, kAXTitleAttribute);
-
-    CGRect rect = CGRectZero;
-    BOOL hasFrame = get_ax_element_frame(element, &rect);
-    BOOL inMenuBarBand = hasFrame && rect.origin.y <= 64.0 && rect.size.height <= 64.0;
-
-    if (debugDump && inMenuBarBand &&
-        (ident.length > 0 || subrole.length > 0 || desc.length > 0 || title.length > 0)) {
-        [debugDump addObject:[NSString stringWithFormat:
-                              @"d=%d role=%@ sub=%@ id=%@ desc=%@ title=%@ frame=(%.0f,%.0f %.0fx%.0f)",
-                              depth, role ?: @"", subrole ?: @"",
-                              ident ?: @"", desc ?: @"", title ?: @"",
-                              rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]];
-    }
-
-    BOOL isExcluded =
-        string_contains_ci(ident, @"io.nolive.") ||
-        string_contains_ci(ident, @"NoLive") ||
-        string_contains_ci(desc, @"NoLive") ||
-        string_contains_ci(title, @"NoLive") ||
-        string_contains_ci(ident, @"AXVisualSupport") ||
-        string_contains_ci(ident, @"DisplayInUse") ||
-        string_contains_ci(ident, @"com.apple.menuextra.clock") ||
-        string_contains_ci(ident, @"com.apple.menuextra.controlcenter") ||
-        string_contains_ci(ident, @"BentoBox") ||
-        string_contains_ci(desc, @"Protection Override") ||
-        string_contains_ci(desc, @"Accessibility") ||
-        string_contains_ci(desc, @"Control Center") ||
-        string_contains_ci(title, @"Protection Override");
-
-    if (!isExcluded && inMenuBarBand) {
-        NSArray<NSString *> *actions = copy_ax_action_names(element);
-        BOOL hasExpandAction = [actions containsObject:@"expandLiveActivity"];
-        BOOL isNowPlaying =
-            [ident isEqualToString:@"com.apple.menuextra.now-playing"] ||
-            [subrole isEqualToString:@"AXLiveActivity"] ||
-            hasExpandAction ||
-            (ident && [ident hasPrefix:@"live-activity-pill-"]) ||
-            string_contains_ci(ident, @"live-activity") ||
-            string_contains_ci(ident, @"liveActivity") ||
-            string_contains_ci(ident, @"now-playing") ||
-            string_contains_ci(ident, @"nowplaying") ||
-            string_contains_ci(ident, @"MediaRemote") ||
-            string_contains_ci(desc, @"Now Playing") ||
-            string_contains_ci(title, @"Now Playing");
-
-        if (isNowPlaying) {
-            NSString *key = [NSString stringWithFormat:@"%d_%d_%d",
-                             (int)rect.origin.x, (int)rect.origin.y, (int)rect.size.width];
-            if (![seen containsObject:key]) {
-                [seen addObject:key];
-                [matches addObject:@{
-                    @"element": (__bridge id)element,
-                    @"frame": [NSValue valueWithBytes:&rect objCType:@encode(CGRect)],
-                    @"identifier": ident ?: @"",
-                    @"subrole": subrole ?: @"",
-                    @"actions": actions,
-                }];
-            }
-            return;
-        }
-    }
-
-    auto visitAttr = ^(CFStringRef attr) {
-        CFTypeRef val = nullptr;
-        if (AXUIElementCopyAttributeValue(element, attr, &val) != kAXErrorSuccess || !val) return;
-        id obj = CFBridgingRelease(val);
-        if ([obj isKindOfClass:[NSArray class]]) {
-            for (id child in (NSArray *)obj) {
-                walk_now_playing_candidates((__bridge AXUIElementRef)child,
-                                            depth + 1,
-                                            visitedBudget,
-                                            matches,
-                                            debugDump,
-                                            seen);
-            }
-        } else if (CFGetTypeID((__bridge CFTypeRef)obj) == AXUIElementGetTypeID()) {
-            walk_now_playing_candidates((__bridge AXUIElementRef)obj,
-                                        depth + 1,
-                                        visitedBudget,
-                                        matches,
-                                        debugDump,
-                                        seen);
-        }
+        return btn;
     };
 
-    if (depth == 0) {
-        visitAttr(kAXChildrenAttribute);
-        visitAttr(kAXExtrasMenuBarAttribute);
-        visitAttr(kAXWindowsAttribute);
+    self.prevButton = makeBtn(NSMakeRect(92, 8, 36, 30), @"backward.fill", 14.0,
+                              @selector(handlePrevClicked:), @"Previous Track");
+    self.playPauseButton = makeBtn(NSMakeRect(144, 6, 36, 34), @"play.fill", 19.0,
+                                   @selector(handlePlayPauseClicked:), @"Play / Pause");
+    self.nextButton = makeBtn(NSMakeRect(196, 8, 36, 30), @"forward.fill", 14.0,
+                              @selector(handleNextClicked:), @"Next Track");
+    [root addSubview:self.prevButton];
+    [root addSubview:self.playPauseButton];
+    [root addSubview:self.nextButton];
+
+    [self setPlaceholderArtwork];
+}
+
+- (void)setPlaceholderArtwork {
+    NSImage *note = [NSImage imageWithSystemSymbolName:@"music.note"
+                              accessibilityDescription:@"Music"];
+    if (note) {
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:22.0
+                                                            weight:NSFontWeightRegular];
+        note = [note imageWithSymbolConfiguration:cfg] ?: note;
+        [note setTemplate:YES];
+    }
+    self.artworkView.layer.backgroundColor = [[NSColor quaternaryLabelColor] CGColor];
+    self.artworkView.imageScaling = NSImageScaleNone;
+    self.artworkView.image = note;
+}
+
+- (void)applySnapshot:(NSDictionary *)snapshot {
+    (void)self.view; // ensure view is loaded
+
+    self.hasTrack = [snapshot[@"has_track"] boolValue];
+    self.playing = [snapshot[@"playing"] boolValue];
+    self.duration = [snapshot[@"duration"] doubleValue];
+    self.elapsed = [snapshot[@"elapsed"] doubleValue];
+    self.rate = [snapshot[@"rate"] doubleValue];
+    self.snapshotTimestamp = [snapshot[@"timestamp"] doubleValue];
+
+    NSString *title = [snapshot[@"title"] isKindOfClass:[NSString class]] ? snapshot[@"title"] : @"";
+    NSString *artist = [snapshot[@"artist"] isKindOfClass:[NSString class]] ? snapshot[@"artist"] : @"";
+    NSString *app = [snapshot[@"app"] isKindOfClass:[NSString class]] ? snapshot[@"app"] : @"";
+
+    if (!self.hasTrack) {
+        self.titleLabel.stringValue = @"Nothing Playing";
+        self.subtitleLabel.stringValue = @"";
     } else {
-        visitAttr(kAXChildrenAttribute);
+        self.titleLabel.stringValue = title.length > 0 ? title : (app.length > 0 ? app : @"Now Playing");
+        if (artist.length > 0 && app.length > 0 && ![artist isEqualToString:app]) {
+            self.subtitleLabel.stringValue = [NSString stringWithFormat:@"%@ · %@", artist, app];
+        } else if (artist.length > 0) {
+            self.subtitleLabel.stringValue = artist;
+        } else {
+            self.subtitleLabel.stringValue = app;
+        }
+    }
+
+    if ([snapshot[@"artwork_clear"] boolValue]) {
+        self.artworkImage = nil;
+        [self setPlaceholderArtwork];
+    } else if ([snapshot[@"artwork_b64"] isKindOfClass:[NSString class]]) {
+        NSData *raw = [[NSData alloc] initWithBase64EncodedString:snapshot[@"artwork_b64"] options:0];
+        NSImage *img = raw ? [[NSImage alloc] initWithData:raw] : nil;
+        if (img) {
+            NSImage *squared = center_cropped_square_image(img, 52.0) ?: img;
+            self.artworkImage = squared;
+            self.artworkView.layer.backgroundColor = [[NSColor clearColor] CGColor];
+            self.artworkView.imageScaling = NSImageScaleAxesIndependently;
+            self.artworkView.image = squared;
+        }
+    }
+
+    NSString *ppSym = self.playing ? @"pause.fill" : @"play.fill";
+    NSImage *ppImg = [NSImage imageWithSystemSymbolName:ppSym accessibilityDescription:@"Play / Pause"];
+    if (ppImg) {
+        NSImageSymbolConfiguration *cfg =
+            [NSImageSymbolConfiguration configurationWithPointSize:19.0
+                                                            weight:NSFontWeightMedium];
+        ppImg = [ppImg imageWithSymbolConfiguration:cfg] ?: ppImg;
+        [ppImg setTemplate:YES];
+        self.playPauseButton.image = ppImg;
+    }
+
+    [self updateProgressDisplay];
+}
+
+- (double)interpolatedElapsed {
+    double cur = self.elapsed;
+    if (self.playing && self.rate > 0.0 && self.snapshotTimestamp > 0.0) {
+        double now = [[NSDate date] timeIntervalSince1970];
+        double dt = now - self.snapshotTimestamp;
+        if (dt > 0.0 && dt < 3600.0) {
+            cur += dt * self.rate;
+        }
+    }
+    if (cur < 0.0) cur = 0.0;
+    if (self.duration > 0.0 && cur > self.duration) cur = self.duration;
+    return cur;
+}
+
+- (void)updateProgressDisplay {
+    if (self.isScrubbing) return;
+    if (!self.hasTrack) {
+        self.progressSlider.enabled = NO;
+        self.progressSlider.maxValue = 1.0;
+        self.progressSlider.doubleValue = 0.0;
+        self.elapsedLabel.stringValue = @"0:00";
+        self.durationLabel.stringValue = @"0:00";
+        return;
+    }
+    if (self.duration <= 0.0) {
+        self.progressSlider.enabled = NO;
+        self.progressSlider.maxValue = 1.0;
+        self.progressSlider.doubleValue = 1.0;
+        self.elapsedLabel.stringValue = format_media_time([self interpolatedElapsed]);
+        self.durationLabel.stringValue = @"LIVE";
+        return;
+    }
+
+    double cur = [self interpolatedElapsed];
+    self.progressSlider.enabled = YES;
+    self.progressSlider.maxValue = self.duration;
+    self.progressSlider.doubleValue = cur;
+    self.elapsedLabel.stringValue = format_media_time(cur);
+    self.durationLabel.stringValue = format_media_time(self.duration);
+}
+
+- (void)startLiveTicking {
+    [self stopLiveTicking];
+    [self updateProgressDisplay];
+
+    __weak NoLiveNowPlayingPopoverController *weakSelf = self;
+    dispatch_source_t timer =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                              500 * NSEC_PER_MSEC,
+                              100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        NoLiveNowPlayingPopoverController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf updateProgressDisplay];
+        }
+    });
+    dispatch_resume(timer);
+    self.tickTimer = timer;
+}
+
+- (void)stopLiveTicking {
+    if (self.tickTimer) {
+        dispatch_source_cancel(self.tickTimer);
+        self.tickTimer = nil;
+    }
+    self.isScrubbing = NO;
+}
+
+- (void)handleSliderChanged:(NSSlider *)slider {
+    NSEvent *ev = NSApp.currentEvent;
+    double val = slider.doubleValue;
+    if (ev && (ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeLeftMouseDragged)) {
+        self.isScrubbing = YES;
+        self.elapsedLabel.stringValue = format_media_time(val);
+        return;
+    }
+
+    self.isScrubbing = NO;
+    self.elapsed = val;
+    self.snapshotTimestamp = [[NSDate date] timeIntervalSince1970];
+    self.elapsedLabel.stringValue = format_media_time(val);
+    if (self.onSeekToSeconds) {
+        self.onSeekToSeconds(val);
     }
 }
 
-static NSArray<NSDictionary *> *find_now_playing_live_activity_candidates(
-    NSMutableArray<NSString *> * _Nullable debugDump) {
-    NSRunningApplication *agent = nil;
-    for (NSRunningApplication *running in [NSWorkspace sharedWorkspace].runningApplications) {
-        if ([running.bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"]) {
-            agent = running;
-            break;
-        }
-    }
-    if (!agent) return @[];
-
-    AXUIElementRef appEl = AXUIElementCreateApplication(agent.processIdentifier);
-    if (!appEl) return @[];
-    AXUIElementSetMessagingTimeout(appEl, 0.3f);
-
-    NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    int budget = 600;
-    walk_now_playing_candidates(appEl, 0, &budget, matches, debugDump, seen);
-    CFRelease(appEl);
-    return matches;
+- (void)handlePlayPauseClicked:(id)sender {
+    (void)sender;
+    if (self.onTogglePlayPause) self.onTogglePlayPause();
 }
 
-static BOOL walk_is_live_activity_expanded(AXUIElementRef element, int depth) {
-    if (!element || depth > 8) return NO;
-
-    NSString *ident = copy_ax_string_attr(element, CFSTR("AXIdentifier"));
-    if ([ident isEqualToString:@"live-activity-expanded"] ||
-        [ident isEqualToString:@"av-module-expanded"]) {
-        return YES;
-    }
-
-    NSString *role = copy_ax_string_attr(element, kAXRoleAttribute);
-    if ([role isEqualToString:@"AXPopover"] || [role isEqualToString:@"AXSheet"]) {
-        CGRect rect = CGRectZero;
-        if (get_ax_element_frame(element, &rect) &&
-            rect.size.width >= 150.0 && rect.size.height >= 75.0) {
-            return YES;
-        }
-    }
-
-    auto visitList = ^BOOL(CFStringRef attr) {
-        CFTypeRef val = nullptr;
-        if (AXUIElementCopyAttributeValue(element, attr, &val) != kAXErrorSuccess || !val) {
-            return NO;
-        }
-        NSArray *items = CFBridgingRelease(val);
-        if ([items isKindOfClass:[NSArray class]]) {
-            for (id child in items) {
-                if (walk_is_live_activity_expanded((__bridge AXUIElementRef)child, depth + 1)) {
-                    return YES;
-                }
-            }
-        }
-        return NO;
-    };
-
-    if (depth == 0 && visitList(kAXWindowsAttribute)) {
-        return YES;
-    }
-    return visitList(kAXChildrenAttribute);
+- (void)handlePrevClicked:(id)sender {
+    (void)sender;
+    if (self.onPreviousTrack) self.onPreviousTrack();
 }
 
-static BOOL is_live_activity_expanded_in_agent() {
-    NSRunningApplication *agent = nil;
-    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
-        if ([app.bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"]) {
-            agent = app;
-            break;
-        }
-    }
-    if (!agent) return NO;
-
-    AXUIElementRef appEl = AXUIElementCreateApplication(agent.processIdentifier);
-    if (!appEl) return NO;
-    AXUIElementSetMessagingTimeout(appEl, 0.2f);
-    BOOL expanded = walk_is_live_activity_expanded(appEl, 0);
-    CFRelease(appEl);
-    return expanded;
+- (void)handleNextClicked:(id)sender {
+    (void)sender;
+    if (self.onNextTrack) self.onNextTrack();
 }
 
-static NSDictionary * _Nullable pick_closest_match(NSArray<NSDictionary *> *matches, CGPoint nearPoint) {
-    if (matches.count == 0) return nil;
-    NSDictionary *best = matches.firstObject;
-    double bestDist = 1e18;
-    for (NSDictionary *m in matches) {
-        CGRect r = CGRectZero;
-        [(NSValue *)m[@"frame"] getValue:&r];
-        double dx = CGRectGetMidX(r) - nearPoint.x;
-        double dy = CGRectGetMidY(r) - nearPoint.y;
-        double d = dx * dx + dy * dy;
-        if (d < bestDist) {
-            bestDist = d;
-            best = m;
-        }
-    }
-    return best;
-}
+@end
 
 static BOOL contains_widget_editor_button(AXUIElementRef element, int depth) {
     if (!element || depth > 5) return NO;
@@ -991,19 +986,21 @@ struct NoLiveDaemonConfig {
     bool now_playing_proxy;
     bool focus_proxy;
     bool verbose;
+    const char *mr_helper_dylib_path;
     const char *const *excluded_bundles;
     size_t excluded_bundles_len;
     const char *const *allowed_bundles;
     size_t allowed_bundles_len;
 };
 
-@interface NoLiveDaemonController : NSObject <NSApplicationDelegate>
+@interface NoLiveDaemonController : NSObject <NSApplicationDelegate, NSPopoverDelegate>
 @property (nonatomic, assign) BOOL hideMenubar;
 @property (nonatomic, assign) BOOL autoHideLiveActivity;
 @property (nonatomic, assign) BOOL clockPassthrough;
 @property (nonatomic, assign) BOOL nowPlayingProxy;
 @property (nonatomic, assign) BOOL focusProxy;
 @property (nonatomic, assign) BOOL verbose;
+@property (nonatomic, copy, nullable) NSString *mrHelperDylibPath;
 @property (nonatomic, copy) NSSet<NSString *> *excludedBundles;
 @property (nonatomic, copy) NSSet<NSString *> *extraAllowedBundles;
 @property (nonatomic, strong) NSArray<NSNumber *> *systemItemsToKeep;
@@ -1020,20 +1017,16 @@ struct NoLiveDaemonConfig {
 @property (nonatomic, assign) BOOL loggedClockAXDenied;
 
 @property (nonatomic, strong, nullable) NSStatusItem *nowPlayingStatusItem;
-@property (nonatomic, assign) BOOL liftedForNowPlaying;
-@property (nonatomic, assign) BOOL sawNowPlayingPopover;
-@property (nonatomic, assign) BOOL triedNowPlayingFallbackClick;
-@property (nonatomic, assign) BOOL hasNowPlayingTargetPoint;
-@property (nonatomic, assign) CGPoint nowPlayingTargetPoint;
-@property (nonatomic, assign) uint64_t nowPlayingSessionID;
-@property (nonatomic, assign) CFAbsoluteTime nowPlayingLiftStart;
-@property (nonatomic, copy) NSSet<NSNumber *> *nowPlayingBaselineWindows;
-@property (nonatomic, strong, nullable) dispatch_source_t nowPlayingWatchTimer;
-@property (nonatomic, strong, nullable) dispatch_source_t nowPlayingShowDebounceTimer;
+@property (nonatomic, strong, nullable) NSPopover *nowPlayingPopover;
+@property (nonatomic, strong, nullable) NoLiveNowPlayingPopoverController *nowPlayingVC;
+@property (nonatomic, strong, nullable) NSTask *mrHelperTask;
+@property (nonatomic, strong, nullable) NSPipe *mrHelperStdinPipe;
+@property (nonatomic, strong, nullable) NSPipe *mrHelperStdoutPipe;
+@property (nonatomic, strong, nullable) NSMutableData *mrStdoutBuffer;
 @property (nonatomic, strong, nullable) dispatch_source_t nowPlayingHideDelayTimer;
-@property (nonatomic, copy) NSArray<NSNumber *> *watchedAudioDevices;
-@property (nonatomic, copy, nullable) AudioObjectPropertyListenerBlock audioSystemListenerBlock;
-@property (nonatomic, copy, nullable) AudioObjectPropertyListenerBlock audioDeviceListenerBlock;
+@property (nonatomic, assign) BOOL mrHasTrack;
+@property (nonatomic, assign) BOOL mrIsPlaying;
+@property (nonatomic, assign) int mrRestartCount;
 
 @property (nonatomic, strong, nullable) NSStatusItem *focusStatusItem;
 @property (nonatomic, strong, nullable) NSURL *focusScopedURL;
@@ -1068,6 +1061,9 @@ struct NoLiveDaemonConfig {
     _nowPlayingProxy = cfg->now_playing_proxy ? YES : NO;
     _focusProxy = cfg->focus_proxy ? YES : NO;
     _verbose = cfg->verbose ? YES : NO;
+    if (cfg->mr_helper_dylib_path && cfg->mr_helper_dylib_path[0] != '\0') {
+        _mrHelperDylibPath = [NSString stringWithUTF8String:cfg->mr_helper_dylib_path];
+    }
     _lastFocusStatus = -1;
 
     NSMutableSet<NSString *> *excluded = [NSMutableSet set];
@@ -1094,7 +1090,6 @@ struct NoLiveDaemonConfig {
     }
     _systemItemsToKeep = [sysItems copy];
     _currentBundles = @[];
-    _watchedAudioDevices = @[];
     _workspaceObservers = [NSMutableArray array];
     _eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
     return self;
@@ -1171,20 +1166,9 @@ struct NoLiveDaemonConfig {
     self.replayingClockClick = NO;
     self.hasClickedClockFrame = NO;
     self.clockReplaySessionID += 1;
-    self.liftedForNowPlaying = NO;
 
     [self removeFocusStatusItem];
-    [self cancelNowPlayingAudioTimers];
-    [self removeAudioOutputListeners];
-
-    if (self.nowPlayingWatchTimer) {
-        dispatch_source_cancel(self.nowPlayingWatchTimer);
-        self.nowPlayingWatchTimer = nil;
-    }
-    if (self.nowPlayingStatusItem) {
-        [[NSStatusBar systemStatusBar] removeStatusItem:self.nowPlayingStatusItem];
-        self.nowPlayingStatusItem = nil;
-    }
+    [self removeNowPlayingController];
 
     if (self.liveSweepTimer) {
         dispatch_source_cancel(self.liveSweepTimer);
@@ -1665,17 +1649,18 @@ struct NoLiveDaemonConfig {
     });
 }
 
-// MARK: - Stage 4 Now Playing Menu Bar Proxy
+// MARK: - Stage 4 Native Now Playing Popover (MediaRemote Helper, Zero Permissions)
 
 - (void)installNowPlayingStatusItem {
     if (self.nowPlayingStatusItem) return;
+
     NSStatusItem *item =
         [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     item.autosaveName = @"NoLive.NowPlaying";
     NSStatusBarButton *button = item.button;
     if (button) {
         NSImage *img = [NSImage imageWithSystemSymbolName:@"play.circle"
-                                 accessibilityDescription:@"NoLive Audio"];
+                                 accessibilityDescription:@"Now Playing"];
         if (img) {
             NSImageSymbolConfiguration *cfg =
                 [NSImageSymbolConfiguration configurationWithPointSize:14.0
@@ -1688,21 +1673,38 @@ struct NoLiveDaemonConfig {
         }
         button.toolTip = @"Now Playing (NoLive)";
         [button setAccessibilityIdentifier:@"io.nolive.now-playing-proxy"];
-        [button setAccessibilityLabel:@"NoLive Audio"];
         button.target = self;
         button.action = @selector(handleNowPlayingButtonAction:);
         [button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
     }
-    item.visible = is_any_audio_output_running();
+    item.visible = NO;
     self.nowPlayingStatusItem = item;
-    [self installAudioOutputListeners];
-}
 
-- (void)cancelNowPlayingShowTimer {
-    if (self.nowPlayingShowDebounceTimer) {
-        dispatch_source_cancel(self.nowPlayingShowDebounceTimer);
-        self.nowPlayingShowDebounceTimer = nil;
-    }
+    NoLiveNowPlayingPopoverController *vc = [[NoLiveNowPlayingPopoverController alloc] init];
+    __weak NoLiveDaemonController *weakSelf = self;
+    vc.onTogglePlayPause = ^{
+        [weakSelf sendMediaRemoteCommand:@"toggle"];
+    };
+    vc.onPreviousTrack = ^{
+        [weakSelf sendMediaRemoteCommand:@"prev"];
+    };
+    vc.onNextTrack = ^{
+        [weakSelf sendMediaRemoteCommand:@"next"];
+    };
+    vc.onSeekToSeconds = ^(double sec) {
+        [weakSelf sendMediaRemoteCommand:[NSString stringWithFormat:@"seek %.3f", sec]];
+    };
+    self.nowPlayingVC = vc;
+
+    NSPopover *pop = [[NSPopover alloc] init];
+    pop.contentViewController = vc;
+    pop.contentSize = NSMakeSize(324, 140);
+    pop.behavior = NSPopoverBehaviorTransient;
+    pop.animates = YES;
+    pop.delegate = self;
+    self.nowPlayingPopover = pop;
+
+    [self startMediaRemoteHelper];
 }
 
 - (void)cancelNowPlayingHideTimer {
@@ -1712,459 +1714,244 @@ struct NoLiveDaemonConfig {
     }
 }
 
-- (void)cancelNowPlayingAudioTimers {
-    [self cancelNowPlayingShowTimer];
+- (void)stopMediaRemoteHelper {
+    if (self.mrHelperStdoutPipe) {
+        self.mrHelperStdoutPipe.fileHandleForReading.readabilityHandler = nil;
+        self.mrHelperStdoutPipe = nil;
+    }
+    if (self.mrHelperStdinPipe) {
+        @try {
+            [self.mrHelperStdinPipe.fileHandleForWriting closeFile];
+        } @catch (NSException *) {
+        }
+        self.mrHelperStdinPipe = nil;
+    }
+    if (self.mrHelperTask) {
+        self.mrHelperTask.terminationHandler = nil;
+        if (self.mrHelperTask.isRunning) {
+            [self.mrHelperTask terminate];
+        }
+        self.mrHelperTask = nil;
+    }
+    self.mrStdoutBuffer = nil;
+}
+
+- (void)removeNowPlayingController {
     [self cancelNowPlayingHideTimer];
+    [self.nowPlayingVC stopLiveTicking];
+    if (self.nowPlayingPopover.shown) {
+        [self.nowPlayingPopover close];
+    }
+    self.nowPlayingPopover = nil;
+    self.nowPlayingVC = nil;
+    [self stopMediaRemoteHelper];
+    if (self.nowPlayingStatusItem) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:self.nowPlayingStatusItem];
+        self.nowPlayingStatusItem = nil;
+    }
 }
 
-- (void)installAudioOutputListeners {
-    if (self.audioSystemListenerBlock) return;
+- (void)startMediaRemoteHelper {
+    if (!self.running || !self.nowPlayingProxy) return;
+    if (self.mrHelperDylibPath.length == 0 ||
+        ![[NSFileManager defaultManager] isReadableFileAtPath:self.mrHelperDylibPath]) {
+        [self logError:@"MediaRemote helper dylib unavailable; --now-playing inactive."];
+        return;
+    }
+
+    [self stopMediaRemoteHelper];
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/perl"];
+    NSString *perlLoader =
+        @"use DynaLoader; "
+        @"my $p = shift @ARGV; "
+        @"my $h = DynaLoader::dl_load_file($p, 0) or die DynaLoader::dl_error(); "
+        @"my $s = DynaLoader::dl_find_symbol($h, 'nolive_mr_helper_main') or die 'missing symbol'; "
+        @"DynaLoader::dl_install_xsub('main::run', $s); "
+        @"&run();";
+    task.arguments = @[@"-e", perlLoader, self.mrHelperDylibPath];
+
+    NSPipe *inPipe = [NSPipe pipe];
+    NSPipe *outPipe = [NSPipe pipe];
+    task.standardInput = inPipe;
+    task.standardOutput = outPipe;
+    task.standardError = [NSPipe pipe];
+
+    self.mrHelperStdinPipe = inPipe;
+    self.mrHelperStdoutPipe = outPipe;
+    self.mrStdoutBuffer = [NSMutableData data];
+    self.mrHelperTask = task;
+
     __weak NoLiveDaemonController *weakSelf = self;
-
-    self.audioDeviceListenerBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
-        (void)inNumberAddresses;
-        (void)inAddresses;
-        NoLiveDaemonController *strongSelf = weakSelf;
-        if (strongSelf && strongSelf.running) {
-            [strongSelf handleAudioOutputStateChanged];
+    outPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
+        NSData *chunk = [handle availableData];
+        if (chunk.length == 0) {
+            handle.readabilityHandler = nil;
+            return;
         }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NoLiveDaemonController *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.running || !strongSelf.mrStdoutBuffer) return;
+            [strongSelf consumeMediaRemoteStdoutData:chunk];
+        });
     };
 
-    self.audioSystemListenerBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
-        (void)inNumberAddresses;
-        (void)inAddresses;
-        NoLiveDaemonController *strongSelf = weakSelf;
-        if (strongSelf && strongSelf.running) {
-            [strongSelf refreshAudioDeviceListeners];
-            [strongSelf handleAudioOutputStateChanged];
-        }
+    task.terminationHandler = ^(NSTask *ended) {
+        (void)ended;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NoLiveDaemonController *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.running || !strongSelf.nowPlayingProxy) return;
+            if (strongSelf.mrHelperTask != ended) return;
+            strongSelf.mrHelperTask = nil;
+            if (strongSelf.mrRestartCount < 5) {
+                strongSelf.mrRestartCount += 1;
+                [strongSelf logInfo:@"MediaRemote helper exited; restarting in 2s"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    NoLiveDaemonController *inner = weakSelf;
+                    if (inner && inner.running && inner.nowPlayingProxy && !inner.mrHelperTask) {
+                        [inner startMediaRemoteHelper];
+                    }
+                });
+            }
+        });
     };
 
-    AudioObjectPropertyAddress devicesAddr = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain,
-    };
-    AudioObjectPropertyAddress defaultOutAddr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain,
-    };
-    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
-                                        &devicesAddr,
-                                        dispatch_get_main_queue(),
-                                        self.audioSystemListenerBlock);
-    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
-                                        &defaultOutAddr,
-                                        dispatch_get_main_queue(),
-                                        self.audioSystemListenerBlock);
-
-    [self refreshAudioDeviceListeners];
+    NSError *launchErr = nil;
+    if (![task launchAndReturnError:&launchErr]) {
+        [self logError:[NSString stringWithFormat:@"failed to launch MediaRemote helper: %@",
+                        launchErr.localizedDescription]];
+        [self stopMediaRemoteHelper];
+        return;
+    }
+    [self logInfo:@"MediaRemote Now Playing helper started"];
 }
 
-- (void)refreshAudioDeviceListeners {
-    if (!self.audioDeviceListenerBlock) return;
-    AudioObjectPropertyAddress runningAddr = {
-        kAudioDevicePropertyDeviceIsRunningSomewhere,
-        kAudioObjectPropertyScopeWildcard,
-        kAudioObjectPropertyElementMain,
-    };
-    for (NSNumber *oldDev in self.watchedAudioDevices) {
-        AudioObjectRemovePropertyListenerBlock(static_cast<AudioDeviceID>(oldDev.unsignedIntValue),
-                                               &runningAddr,
-                                               dispatch_get_main_queue(),
-                                               self.audioDeviceListenerBlock);
-    }
+- (void)consumeMediaRemoteStdoutData:(NSData *)chunk {
+    [self.mrStdoutBuffer appendData:chunk];
+    const uint8_t newline = '\n';
+    NSData *nlData = [NSData dataWithBytes:&newline length:1];
 
-    NSArray<NSNumber *> *currentDevices = enumerate_audio_output_devices();
-    for (NSNumber *dev in currentDevices) {
-        AudioObjectAddPropertyListenerBlock(static_cast<AudioDeviceID>(dev.unsignedIntValue),
-                                            &runningAddr,
-                                            dispatch_get_main_queue(),
-                                            self.audioDeviceListenerBlock);
-    }
-    self.watchedAudioDevices = currentDevices;
-}
+    while (YES) {
+        NSRange range = [self.mrStdoutBuffer rangeOfData:nlData
+                                                 options:0
+                                                   range:NSMakeRange(0, self.mrStdoutBuffer.length)];
+        if (range.location == NSNotFound) break;
 
-- (void)removeAudioOutputListeners {
-    if (self.audioDeviceListenerBlock) {
-        AudioObjectPropertyAddress runningAddr = {
-            kAudioDevicePropertyDeviceIsRunningSomewhere,
-            kAudioObjectPropertyScopeWildcard,
-            kAudioObjectPropertyElementMain,
-        };
-        for (NSNumber *dev in self.watchedAudioDevices) {
-            AudioObjectRemovePropertyListenerBlock(static_cast<AudioDeviceID>(dev.unsignedIntValue),
-                                                   &runningAddr,
-                                                   dispatch_get_main_queue(),
-                                                   self.audioDeviceListenerBlock);
+        NSData *lineData = [self.mrStdoutBuffer subdataWithRange:NSMakeRange(0, range.location)];
+        [self.mrStdoutBuffer replaceBytesInRange:NSMakeRange(0, range.location + 1)
+                                       withBytes:nullptr
+                                          length:0];
+        if (lineData.length == 0) continue;
+
+        id parsed = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            self.mrRestartCount = 0;
+            [self handleMediaRemoteSnapshot:(NSDictionary *)parsed];
         }
-        self.watchedAudioDevices = @[];
-        self.audioDeviceListenerBlock = nil;
-    }
-
-    if (self.audioSystemListenerBlock) {
-        AudioObjectPropertyAddress devicesAddr = {
-            kAudioHardwarePropertyDevices,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain,
-        };
-        AudioObjectPropertyAddress defaultOutAddr = {
-            kAudioHardwarePropertyDefaultOutputDevice,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain,
-        };
-        AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject,
-                                               &devicesAddr,
-                                               dispatch_get_main_queue(),
-                                               self.audioSystemListenerBlock);
-        AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject,
-                                               &defaultOutAddr,
-                                               dispatch_get_main_queue(),
-                                               self.audioSystemListenerBlock);
-        self.audioSystemListenerBlock = nil;
     }
 }
 
-- (void)handleAudioOutputStateChanged {
-    if (!self.running || !self.nowPlayingStatusItem) return;
+- (void)sendMediaRemoteCommand:(NSString *)cmd {
+    if (!self.mrHelperStdinPipe || !self.mrHelperTask.isRunning) return;
+    NSString *line = [cmd stringByAppendingString:@"\n"];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    @try {
+        [self.mrHelperStdinPipe.fileHandleForWriting writeData:data];
+    } @catch (NSException *ex) {
+        [self logError:[NSString stringWithFormat:@"failed writing to MediaRemote helper: %@", ex.reason]];
+    }
+}
 
-    BOOL running = is_any_audio_output_running();
-    __weak NoLiveDaemonController *weakSelf = self;
+- (void)handleMediaRemoteSnapshot:(NSDictionary *)snapshot {
+    self.mrHasTrack = [snapshot[@"has_track"] boolValue];
+    self.mrIsPlaying = [snapshot[@"playing"] boolValue];
+    [self.nowPlayingVC applySnapshot:snapshot];
 
-    if (running) {
-        [self cancelNowPlayingHideTimer];
-        if (!self.nowPlayingStatusItem.visible && !self.nowPlayingShowDebounceTimer) {
-            // Brief 600ms debounce avoids flashing the icon on short system notification sounds.
-            dispatch_source_t timer =
-                dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-            dispatch_source_set_timer(timer,
-                                      dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC),
-                                      DISPATCH_TIME_FOREVER,
-                                      50 * NSEC_PER_MSEC);
-            dispatch_source_set_event_handler(timer, ^{
-                NoLiveDaemonController *strongSelf = weakSelf;
-                if (!strongSelf) return;
-                [strongSelf cancelNowPlayingShowTimer];
-                if (strongSelf.running && strongSelf.nowPlayingStatusItem &&
-                    is_any_audio_output_running()) {
-                    strongSelf.nowPlayingStatusItem.visible = YES;
-                    [strongSelf logInfo:@"audio output active; showing Now Playing icon"];
-                }
-            });
-            dispatch_resume(timer);
-            self.nowPlayingShowDebounceTimer = timer;
-        }
+    NSString *title = [snapshot[@"title"] isKindOfClass:[NSString class]] ? snapshot[@"title"] : @"";
+    if (title.length > 0) {
+        self.nowPlayingStatusItem.button.toolTip = title;
     } else {
-        [self cancelNowPlayingShowTimer];
-        if (self.nowPlayingStatusItem.visible && !self.liftedForNowPlaying &&
-            !self.nowPlayingHideDelayTimer) {
-            // Linger 10s after pause/stop so users can still scrub or resume, then hide cleanly.
-            dispatch_source_t timer =
-                dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-            dispatch_source_set_timer(timer,
-                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
-                                      DISPATCH_TIME_FOREVER,
-                                      500 * NSEC_PER_MSEC);
-            dispatch_source_set_event_handler(timer, ^{
-                NoLiveDaemonController *strongSelf = weakSelf;
-                if (!strongSelf) return;
-                [strongSelf cancelNowPlayingHideTimer];
-                if (strongSelf.running && strongSelf.nowPlayingStatusItem &&
-                    !strongSelf.liftedForNowPlaying && !is_any_audio_output_running()) {
-                    strongSelf.nowPlayingStatusItem.visible = NO;
-                    [strongSelf logInfo:@"audio output idle; hiding Now Playing icon"];
-                }
-            });
-            dispatch_resume(timer);
-            self.nowPlayingHideDelayTimer = timer;
+        self.nowPlayingStatusItem.button.toolTip = @"Now Playing (NoLive)";
+    }
+
+    [self updateNowPlayingIconVisibility];
+}
+
+- (void)updateNowPlayingIconVisibility {
+    if (!self.nowPlayingStatusItem) return;
+
+    if (self.mrIsPlaying) {
+        [self cancelNowPlayingHideTimer];
+        if (!self.nowPlayingStatusItem.visible) {
+            self.nowPlayingStatusItem.visible = YES;
+            [self logInfo:@"MediaRemote playing; showing Now Playing icon"];
         }
+        return;
+    }
+
+    // Keep icon visible while user is actively interacting with the popover.
+    if (self.nowPlayingPopover.shown) {
+        [self cancelNowPlayingHideTimer];
+        return;
+    }
+
+    if (!self.mrHasTrack) {
+        [self cancelNowPlayingHideTimer];
+        if (self.nowPlayingStatusItem.visible) {
+            self.nowPlayingStatusItem.visible = NO;
+            [self logInfo:@"no active media track; hiding Now Playing icon"];
+        }
+        return;
+    }
+
+    // Track is paused: linger 15s so user can briefly pause/resume, then hide cleanly.
+    if (self.nowPlayingStatusItem.visible && !self.nowPlayingHideDelayTimer) {
+        __weak NoLiveDaemonController *weakSelf = self;
+        dispatch_source_t timer =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+                                  DISPATCH_TIME_FOREVER,
+                                  500 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(timer, ^{
+            NoLiveDaemonController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf cancelNowPlayingHideTimer];
+            if (strongSelf.running && strongSelf.nowPlayingStatusItem &&
+                !strongSelf.mrIsPlaying && !strongSelf.nowPlayingPopover.shown) {
+                strongSelf.nowPlayingStatusItem.visible = NO;
+                [strongSelf logInfo:@"playback paused/idle; hiding Now Playing icon"];
+            }
+        });
+        dispatch_resume(timer);
+        self.nowPlayingHideDelayTimer = timer;
     }
 }
 
 - (void)handleNowPlayingButtonAction:(id)sender {
     (void)sender;
-    NSEvent *event = NSApp.currentEvent;
-    BOOL isRightClick = event && (event.type == NSEventTypeRightMouseUp ||
-                                  (event.modifierFlags & NSEventModifierFlagControl) != 0);
-    if (isRightClick || !AXIsProcessTrusted()) {
-        [self showNowPlayingFallbackMenu];
+    if (!self.nowPlayingPopover || !self.nowPlayingStatusItem.button) return;
+
+    if (self.nowPlayingPopover.shown) {
+        [self.nowPlayingPopover performClose:nil];
         return;
     }
 
-    if (self.liftedForNowPlaying) {
-        [self finishNowPlayingSessionWithReason:@"toggled"];
-        return;
-    }
-
-    CGPoint clickPt = CGPointZero;
-    CGEventRef probe = CGEventCreate(nullptr);
-    if (probe) {
-        clickPt = CGEventGetLocation(probe);
-        CFRelease(probe);
-    }
-    [self beginNowPlayingPassthroughNearPoint:clickPt];
+    [self sendMediaRemoteCommand:@"refresh"];
+    [self.nowPlayingVC startLiveTicking];
+    [self.nowPlayingPopover showRelativeToRect:self.nowPlayingStatusItem.button.bounds
+                                        ofView:self.nowPlayingStatusItem.button
+                                 preferredEdge:NSRectEdgeMinY];
+    [NSApp activateIgnoringOtherApps:YES];
 }
 
-- (void)showNowPlayingFallbackMenu {
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"NoLive Now Playing"];
-    if (AXIsProcessTrusted()) {
-        NSMenuItem *openItem =
-            [[NSMenuItem alloc] initWithTitle:@"Open Now Playing"
-                                       action:@selector(menuOpenNowPlaying:)
-                                keyEquivalent:@""];
-        openItem.target = self;
-        [menu addItem:openItem];
-    } else {
-        NSMenuItem *grantItem =
-            [[NSMenuItem alloc] initWithTitle:@"Grant Access for 1-Click Now Playing…"
-                                       action:@selector(menuGrantAccess:)
-                                keyEquivalent:@""];
-        grantItem.target = self;
-        [menu addItem:grantItem];
+- (void)popoverDidClose:(NSNotification *)notification {
+    if (notification.object == self.nowPlayingPopover) {
+        [self.nowPlayingVC stopLiveTicking];
+        [self updateNowPlayingIconVisibility];
     }
-
-    NSMenuItem *revealItem =
-        [[NSMenuItem alloc] initWithTitle:@"Reveal Native Menu Bar (10s)"
-                                   action:@selector(menuRevealNativeBarTemporarily:)
-                            keyEquivalent:@""];
-    revealItem.target = self;
-    [menu addItem:revealItem];
-
-    if (self.nowPlayingStatusItem) {
-        self.nowPlayingStatusItem.menu = menu;
-        [self.nowPlayingStatusItem.button performClick:nil];
-        self.nowPlayingStatusItem.menu = nil;
-    }
-}
-
-- (void)menuOpenNowPlaying:(id)sender {
-    (void)sender;
-    CGPoint clickPt = CGPointZero;
-    CGEventRef probe = CGEventCreate(nullptr);
-    if (probe) {
-        clickPt = CGEventGetLocation(probe);
-        CFRelease(probe);
-    }
-    [self beginNowPlayingPassthroughNearPoint:clickPt];
-}
-
-- (void)menuGrantAccess:(id)sender {
-    (void)sender;
-    NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES};
-    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-    NSURL *url = [NSURL URLWithString:
-        @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"];
-    if (url) {
-        [[NSWorkspace sharedWorkspace] openURL:url];
-    }
-}
-
-- (void)menuRevealNativeBarTemporarily:(id)sender {
-    (void)sender;
-    if (!self.running || !self.hideMenubar) return;
-    [self cancelNowPlayingWatchTimer];
-    self.nowPlayingSessionID += 1;
-    uint64_t sid = self.nowPlayingSessionID;
-    self.liftedForNowPlaying = YES;
-    self.temporarilyLifted = YES;
-    self.generation += 1;
-
-    if (self.activeAssertion) {
-        [self invalidateAssertion:self.activeAssertion];
-        self.activeAssertion = nil;
-    }
-    [self logInfo:@"temporarily revealed native menu bar for 10s"];
-
-    __weak NoLiveDaemonController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        NoLiveDaemonController *strongSelf = weakSelf;
-        if (strongSelf && strongSelf.nowPlayingSessionID == sid) {
-            [strongSelf finishNowPlayingSessionWithReason:@"reveal-timeout"];
-        }
-    });
-}
-
-- (void)cancelNowPlayingWatchTimer {
-    if (self.nowPlayingWatchTimer) {
-        dispatch_source_cancel(self.nowPlayingWatchTimer);
-        self.nowPlayingWatchTimer = nil;
-    }
-}
-
-- (void)finishNowPlayingSessionWithReason:(NSString *)reason {
-    [self cancelNowPlayingWatchTimer];
-    if (!self.liftedForNowPlaying) return;
-    self.liftedForNowPlaying = NO;
-    self.sawNowPlayingPopover = NO;
-    self.triedNowPlayingFallbackClick = NO;
-    self.hasNowPlayingTargetPoint = NO;
-    self.temporarilyLifted = NO;
-    [self logInfo:[NSString stringWithFormat:@"restoring menu bar hiding after Now Playing (%@)", reason]];
-    if (self.running && self.hideMenubar) {
-        [self applyRestrictionForce:YES];
-    }
-    [self handleAudioOutputStateChanged];
-}
-
-- (void)beginNowPlayingPassthroughNearPoint:(CGPoint)nearPoint {
-    if (!self.running || !self.hideMenubar) return;
-    [self cancelNowPlayingWatchTimer];
-
-    self.nowPlayingSessionID += 1;
-    uint64_t sid = self.nowPlayingSessionID;
-    self.nowPlayingBaselineWindows = snapshot_popover_window_numbers();
-    self.nowPlayingLiftStart = CFAbsoluteTimeGetCurrent();
-    self.liftedForNowPlaying = YES;
-    self.sawNowPlayingPopover = NO;
-    self.triedNowPlayingFallbackClick = NO;
-    self.hasNowPlayingTargetPoint = NO;
-    self.temporarilyLifted = YES;
-    self.generation += 1;
-
-    if (self.activeAssertion) {
-        [self invalidateAssertion:self.activeAssertion];
-        self.activeAssertion = nil;
-    }
-
-    [self attemptOpenNowPlayingForSession:sid nearPoint:nearPoint attempt:0];
-}
-
-- (void)attemptOpenNowPlayingForSession:(uint64_t)sid
-                              nearPoint:(CGPoint)nearPoint
-                                attempt:(int)attempt {
-    if (!self.running || !self.liftedForNowPlaying || self.nowPlayingSessionID != sid) return;
-
-    static const int64_t kAttemptDelaysMs[] = {60, 90, 120, 150};
-    int64_t delayMs = (attempt < 4) ? kAttemptDelaysMs[attempt] : 150;
-    __weak NoLiveDaemonController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-        NoLiveDaemonController *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.running || !strongSelf.liftedForNowPlaying ||
-            strongSelf.nowPlayingSessionID != sid) {
-            return;
-        }
-
-        NSMutableArray<NSString *> *debugDump =
-            (strongSelf.verbose && attempt == 3) ? [NSMutableArray array] : nil;
-        NSArray<NSDictionary *> *matches = find_now_playing_live_activity_candidates(debugDump);
-
-        if (matches.count == 0 && attempt < 3) {
-            [strongSelf attemptOpenNowPlayingForSession:sid
-                                              nearPoint:nearPoint
-                                                attempt:attempt + 1];
-            return;
-        }
-
-        NSDictionary *chosen = pick_closest_match(matches, nearPoint);
-        if (!chosen) {
-            if (debugDump.count > 0) {
-                [strongSelf logInfo:@"Now Playing Live Activity not found; MenuBarAgent AX elements:"];
-                for (NSString *line in debugDump) {
-                    [strongSelf logInfo:[NSString stringWithFormat:@"  %@", line]];
-                }
-            }
-            [strongSelf finishNowPlayingSessionWithReason:@"now-playing-not-found"];
-            return;
-        }
-
-        CGRect targetFrame = CGRectZero;
-        [(NSValue *)chosen[@"frame"] getValue:&targetFrame];
-        CGPoint center = CGPointMake(CGRectGetMidX(targetFrame), CGRectGetMidY(targetFrame));
-        strongSelf.nowPlayingTargetPoint = center;
-        strongSelf.hasNowPlayingTargetPoint = YES;
-
-        AXUIElementRef targetEl = (__bridge AXUIElementRef)chosen[@"element"];
-        NSArray<NSString *> *actions = chosen[@"actions"];
-        CFStringRef actionToRun =
-            [actions containsObject:@"expandLiveActivity"]
-                ? CFSTR("expandLiveActivity")
-                : kAXPressAction;
-        AXError pressErr = AXUIElementPerformAction(targetEl, actionToRun);
-        if (pressErr != kAXErrorSuccess) {
-            strongSelf.triedNowPlayingFallbackClick = YES;
-            post_synthetic_left_click(center);
-        }
-
-        [strongSelf logInfo:[NSString stringWithFormat:@"triggered Now Playing Live Activity (id=%@, subrole=%@, action=%@, err=%d)",
-                             chosen[@"identifier"],
-                             chosen[@"subrole"],
-                             (__bridge NSString *)actionToRun,
-                             (int)pressErr]];
-        [strongSelf startNowPlayingPopoverWatcherForSession:sid];
-    });
-}
-
-- (BOOL)isNowPlayingPopoverCurrentlyOpen {
-    NSSet<NSNumber *> *current = snapshot_popover_window_numbers();
-    for (NSNumber *winNum in current) {
-        if (![self.nowPlayingBaselineWindows containsObject:winNum]) {
-            return YES;
-        }
-    }
-    return is_live_activity_expanded_in_agent();
-}
-
-- (void)startNowPlayingPopoverWatcherForSession:(uint64_t)sid {
-    [self cancelNowPlayingWatchTimer];
-    __weak NoLiveDaemonController *weakSelf = self;
-    dispatch_source_t timer =
-        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer,
-                              dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),
-                              120 * NSEC_PER_MSEC,
-                              25 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{
-        NoLiveDaemonController *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.running || !strongSelf.liftedForNowPlaying ||
-            strongSelf.nowPlayingSessionID != sid) {
-            if (strongSelf) [strongSelf cancelNowPlayingWatchTimer];
-            return;
-        }
-
-        BOOL isOpen = [strongSelf isNowPlayingPopoverCurrentlyOpen];
-        CFTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - strongSelf.nowPlayingLiftStart;
-        if (isOpen) {
-            strongSelf.sawNowPlayingPopover = YES;
-            if (elapsed > 600.0) {
-                [strongSelf finishNowPlayingSessionWithReason:@"max-duration"];
-            }
-            return;
-        }
-
-        if (strongSelf.sawNowPlayingPopover) {
-            [strongSelf finishNowPlayingSessionWithReason:@"popover-closed"];
-            return;
-        }
-
-        // If AX action didn't visibly expand the pill, re-locate its fresh frame and click once.
-        if (!strongSelf.triedNowPlayingFallbackClick && elapsed >= 0.30) {
-            strongSelf.triedNowPlayingFallbackClick = YES;
-            NSArray<NSDictionary *> *freshMatches = find_now_playing_live_activity_candidates(nil);
-            NSDictionary *fresh = pick_closest_match(freshMatches, strongSelf.nowPlayingTargetPoint);
-            CGPoint pt = strongSelf.nowPlayingTargetPoint;
-            if (fresh) {
-                CGRect r = CGRectZero;
-                [(NSValue *)fresh[@"frame"] getValue:&r];
-                pt = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
-                strongSelf.nowPlayingTargetPoint = pt;
-                strongSelf.hasNowPlayingTargetPoint = YES;
-            }
-            if (strongSelf.hasNowPlayingTargetPoint) {
-                [strongSelf logInfo:@"retrying Now Playing expansion with synthetic click"];
-                post_synthetic_left_click(pt);
-            }
-            return;
-        }
-
-        if (elapsed >= 2.5) {
-            [strongSelf finishNowPlayingSessionWithReason:@"no-popover-opened"];
-        }
-    });
-    dispatch_resume(timer);
-    self.nowPlayingWatchTimer = timer;
 }
 
 // MARK: - Stage 5 Focus Mode Stand-In (Folder-Scoped ~/Library/DoNotDisturb/DB)
