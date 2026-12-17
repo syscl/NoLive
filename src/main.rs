@@ -1,5 +1,10 @@
 //! NoLive — Hide macOS 27.3+ Protection Override Live Activities and fallback
-//! menu bar indicator natively in Rust + Objective-C++, with zero Xcode required.
+//! menu bar indicator natively in Rust with a minimal Objective-C shim (zero Xcode).
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod allowlist_fsm;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod live_sweep_fsm;
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -361,6 +366,7 @@ EXAMPLES:
         let verb = if hidden { "Hidden" } else { "Shown" };
         let mut had_failure = false;
         let mut mutated: Vec<(String, Option<String>)> = Vec::new();
+        let ua_scope = bridge::UniversalAccessScope::enter();
 
         if clients.is_empty() {
             let detected = bridge::enumerate_clients();
@@ -372,7 +378,7 @@ EXAMPLES:
                 if client.is_hidden == hidden {
                     continue;
                 }
-                if bridge::set_live_activity_hidden(&client.id, hidden) {
+                if ua_scope.set_live_activity_hidden(&client.id, hidden) {
                     mutated.push((client.id.clone(), Some(client.display_name.clone())));
                 } else {
                     had_failure = true;
@@ -400,7 +406,7 @@ EXAMPLES:
                     );
                     continue;
                 }
-                if bridge::set_live_activity_hidden(id, hidden) {
+                if ua_scope.set_live_activity_hidden(id, hidden) {
                     mutated.push((id.clone(), None));
                 } else {
                     had_failure = true;
@@ -408,6 +414,7 @@ EXAMPLES:
                 }
             }
         }
+        drop(ua_scope);
 
         if let Some((sample_id, _)) = mutated.first()
             && verify_persisted_hidden(sample_id) == Some(!hidden)
@@ -585,18 +592,14 @@ EXAMPLES:
                     println!("Stopped and removed LaunchAgent: {}", plist.display());
                 }
 
-                // Restore Control Center menu bar allowlist entries.
+                // Restore Control Center menu bar allowlist entries in a single pass.
                 let mut restored_allowlist = false;
                 if bridge::is_controlcenter_access_granted() {
-                    let disallowed: Vec<String> = bundles_to_restore
-                        .into_iter()
-                        .filter(|b| bridge::is_allowlist_disallowed(b) == Some(true))
-                        .collect();
-                    if !disallowed.is_empty() && bridge::restore_allowlist_entries(&disallowed) {
+                    let restored_count = bridge::restore_allowlist_entries(&bundles_to_restore);
+                    if restored_count > 0 {
                         restored_allowlist = true;
                         println!(
-                            "Restored Control Center menu bar allowlist ({} bundle(s)).",
-                            disallowed.len()
+                            "Restored Control Center menu bar allowlist ({restored_count} bundle(s))."
                         );
                     }
                 } else if removed_plist.is_some() {
@@ -614,8 +617,9 @@ EXAMPLES:
                         .collect();
                     if !hidden_clients.is_empty() {
                         if bridge::is_universalaccess_writable() {
+                            let ua_scope = bridge::UniversalAccessScope::enter();
                             for client in &hidden_clients {
-                                if bridge::set_live_activity_hidden(&client.id, false) {
+                                if ua_scope.set_live_activity_hidden(&client.id, false) {
                                     restored_live += 1;
                                 }
                             }
@@ -783,6 +787,36 @@ EXAMPLES:
                 )
                 .is_err()
             );
+
+            // RemoveIfDisallowed leaves isAllowed=true entries intact and only removes isAllowed=false.
+            let (allowed_only, _) = bridge::mutate_tracked_apps_for_test(
+                None,
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Allow,
+            )
+            .unwrap();
+            let (still_allowed, changed_allowed) = bridge::mutate_tracked_apps_for_test(
+                Some(&allowed_only),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::RemoveIfDisallowed,
+            )
+            .unwrap();
+            assert!(!changed_allowed);
+            assert_eq!(allowed_only, still_allowed);
+
+            let (disallowed_only, _) = bridge::mutate_tracked_apps_for_test(
+                Some(&allowed_only),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            let (_, removed_disallowed) = bridge::mutate_tracked_apps_for_test(
+                Some(&disallowed_only),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::RemoveIfDisallowed,
+            )
+            .unwrap();
+            assert!(removed_disallowed);
         }
 
         #[test]

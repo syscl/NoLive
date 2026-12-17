@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::ptr;
 
 pub const DEFAULT_EXCLUDED_BUNDLE_ID: &str = "com.apple.accessibility.AXVisualSupportAgent";
 
@@ -39,7 +40,7 @@ unsafe extern "C" {
     fn nolive_controlcenter_access_granted() -> bool;
     fn nolive_request_required_access() -> bool;
     fn nolive_allowlist_is_disallowed(bundle_id: *const c_char) -> i32;
-    fn nolive_allowlist_restore(bundle_ids: *const *const c_char, bundle_ids_len: usize) -> bool;
+    fn nolive_allowlist_restore(bundle_ids: *const *const c_char, bundle_ids_len: usize) -> usize;
     #[cfg(test)]
     fn nolive_tracked_apps_mutate_for_test(
         input: *const u8,
@@ -54,9 +55,42 @@ unsafe extern "C" {
     fn nolive_macos_version(buf: *mut c_char, cap: usize);
     fn nolive_bundle_identifier(buf: *mut c_char, cap: usize);
     fn nolive_live_activity_is_hidden(client_id: *const c_char) -> bool;
-    fn nolive_live_activity_set_hidden(client_id: *const c_char, hidden: bool) -> bool;
+    fn nolive_universalaccess_scope_enter() -> *mut c_void;
+    fn nolive_universalaccess_scope_leave(handle: *mut c_void);
+    fn nolive_live_activity_set_hidden_in_scope(client_id: *const c_char, hidden: bool) -> bool;
     fn nolive_enumerate_clients(cb: ClientCallback, ctx: *mut c_void);
     fn nolive_daemon_run(cfg: *const RawDaemonConfig) -> i32;
+}
+
+/// Holds a temporary Universal Access security-scoped bookmark active across
+/// batched `hide` / `show` / `uninstall` mutations so we resolve it once instead
+/// of once per client.
+pub struct UniversalAccessScope {
+    handle: *mut c_void,
+}
+
+impl UniversalAccessScope {
+    pub fn enter() -> Self {
+        Self {
+            handle: unsafe { nolive_universalaccess_scope_enter() },
+        }
+    }
+
+    pub fn set_live_activity_hidden(&self, client_id: &str, hidden: bool) -> bool {
+        let Ok(c_id) = CString::new(client_id) else {
+            return false;
+        };
+        unsafe { nolive_live_activity_set_hidden_in_scope(c_id.as_ptr(), hidden) }
+    }
+}
+
+impl Drop for UniversalAccessScope {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { nolive_universalaccess_scope_leave(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
 }
 
 pub fn live_activity_api_available() -> bool {
@@ -75,7 +109,7 @@ pub fn request_required_access() -> bool {
     unsafe { nolive_request_required_access() }
 }
 
-/// Returns `Some(true)` if disallowed in Control Center's trackedApplications,
+/// Returns `Some(true)` if disallowed in Control Center's `trackedApplications`,
 /// `Some(false)` if allowed or absent, or `None` if inaccessible.
 pub fn is_allowlist_disallowed(bundle_id: &str) -> Option<bool> {
     let c_id = CString::new(bundle_id).ok()?;
@@ -86,13 +120,15 @@ pub fn is_allowlist_disallowed(bundle_id: &str) -> Option<bool> {
     }
 }
 
-pub fn restore_allowlist_entries(bundle_ids: &[String]) -> bool {
+/// Restores only entries currently marked `isAllowed == false` in a single pass.
+/// Returns the number of restored entries.
+pub fn restore_allowlist_entries(bundle_ids: &[String]) -> usize {
     let c_ids: Vec<CString> = bundle_ids
         .iter()
         .filter_map(|s| CString::new(s.as_str()).ok())
         .collect();
     if c_ids.is_empty() {
-        return false;
+        return 0;
     }
     let ptrs: Vec<*const c_char> = c_ids.iter().map(|s| s.as_ptr()).collect();
     unsafe { nolive_allowlist_restore(ptrs.as_ptr(), ptrs.len()) }
@@ -104,6 +140,7 @@ pub enum TrackedAppsOp {
     Disallow = 0,
     Allow = 1,
     Remove = 2,
+    RemoveIfDisallowed = 3,
 }
 
 #[cfg(test)]
@@ -115,7 +152,7 @@ pub fn mutate_tracked_apps_for_test(
     let c_id = CString::new(bundle_id).unwrap();
     let (in_ptr, in_len) = match input {
         Some(b) => (b.as_ptr(), b.len()),
-        None => (std::ptr::null(), 0),
+        None => (ptr::null(), 0),
     };
     let mut out = vec![0u8; 64 * 1024];
     let mut out_len: usize = 0;
@@ -167,13 +204,6 @@ pub fn is_live_activity_hidden(client_id: &str) -> bool {
     unsafe { nolive_live_activity_is_hidden(c_id.as_ptr()) }
 }
 
-pub fn set_live_activity_hidden(client_id: &str, hidden: bool) -> bool {
-    let Ok(c_id) = CString::new(client_id) else {
-        return false;
-    };
-    unsafe { nolive_live_activity_set_hidden(c_id.as_ptr(), hidden) }
-}
-
 extern "C" fn collect_client_cb(
     client_id: *const c_char,
     display_name: *const c_char,
@@ -213,7 +243,11 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
 
     let raw = RawDaemonConfig {
         verbose: cfg.verbose,
-        excluded_bundles: excluded_ptrs.as_ptr(),
+        excluded_bundles: if excluded_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            excluded_ptrs.as_ptr()
+        },
         excluded_bundles_len: excluded_ptrs.len(),
     };
 

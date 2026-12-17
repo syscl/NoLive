@@ -6,16 +6,16 @@ fn main() {
         let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let info_plist = manifest_dir.join("Info.plist");
 
-        println!("cargo:rerun-if-changed=src/macos_bridge.mm");
+        println!("cargo:rerun-if-changed=src/macos_bridge.m");
+        println!("cargo:rerun-if-changed=src/fsm_ffi.h");
         println!("cargo:rerun-if-changed=Info.plist");
         println!("cargo:rerun-if-env-changed=NOLIVE_VERSION");
 
+        // Plain Objective-C (no C++ / libc++) with ARC and exceptions disabled.
         cc::Build::new()
-            .cpp(true)
-            .file("src/macos_bridge.mm")
-            .flag("-ObjC++")
+            .file("src/macos_bridge.m")
             .flag("-fobjc-arc")
-            .flag("-std=c++17")
+            .flag("-fno-exceptions")
             .flag("-Wall")
             .flag("-Wextra")
             .compile("nolive_macos_bridge");

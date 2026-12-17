@@ -4,7 +4,7 @@
 
 # NoLive
 
-**Hide macOS 27.3+ Protection Override Live Activities and the persistent fallback menu bar icon natively in Rust + Objective-C++.**
+**Hide macOS 27.3+ Protection Override Live Activities and the persistent fallback menu bar icon natively in Rust + Objective-C.**
 
 Self-contained, **rootless**, NO **Full Disk Access**, NO **SIP** changes, no screen-capture overlays!
 
@@ -14,9 +14,9 @@ Self-contained, **rootless**, NO **Full Disk Access**, NO **SIP** changes, no sc
   <sub>Hides the persistent Protection Override Live Activity pill (right) and its fallback menu bar icon—while keeping native Now Playing (left), Focus / Do Not Disturb, Spotlight, Clock → Notification Center, and all other Live Activities completely untouched.</sub>
 </p>
 
-- **Minimal intrusion, native everything:** Updates macOS's built-in Control Center allowlist via `CFPreferences` instead of locking down the menu bar or faking system UI keeping Now Playing, Focus, Spotlight, VPN, Time Machine, Clock → Notification Center, and other Live Activities **100% native** and resilient across macOS updates.
-- **No Full Disk Access & no Accessibility:** `nolive grant` uses scoped single-file/folder access (`com.apple.universalaccess.plist` + Control Center preferences) so no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
-- **Tiny & event-driven:** Single ~420 KB Rust + (Objective-)C++ binary (zero Xcode); reacts via Darwin notifications and `VNODE` watchers with zero polling subprocesses.
+- **Native everything, minimal intrusion:** Updates macOS's built-in Control Center allowlist via `CFPreferences` instead of locking down the menu bar or faking system UI keeping Now Playing, Focus, Spotlight, VPN, Time Machine, Clock → Notification Center, and other Live Activities **100% native** and resilient across macOS updates.
+- **Scoped Permissions & no Accessibility:** `nolive grant` uses scoped single-file/folder access so no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
+- **Tiny & event-driven:** Single 0.4MB Rust + Objective-C binary with zero polling subprocesses.
 - **Clean stop & uninstall:** Stop anytime with `nolive stop`, or restore macOS defaults cleanly with `nolive uninstall`.
 
 <p align="center">
