@@ -8,6 +8,7 @@ fn main() {
 
         println!("cargo:rerun-if-changed=src/macos_bridge.mm");
         println!("cargo:rerun-if-changed=Info.plist");
+        println!("cargo:rerun-if-env-changed=NOLIVE_VERSION");
 
         cc::Build::new()
             .cpp(true)

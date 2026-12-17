@@ -24,7 +24,10 @@ mod cli {
     use crate::bridge::{self, DEFAULT_EXCLUDED_BUNDLE_ID, DaemonConfig};
     use crate::launchagent;
 
-    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    const VERSION: &str = match option_env!("NOLIVE_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    };
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {

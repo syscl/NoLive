@@ -120,10 +120,17 @@ jobs:
       - name: Build release binary (arm64)
         env:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
-        run: cargo build --locked --release --target aarch64-apple-darwin
-
-      - name: Verify Mach-O arch & embedded Info.plist
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          ver="${TAG#v}"
+          /usr/bin/plutil -replace CFBundleShortVersionString -string "${ver}" Info.plist
+          NOLIVE_VERSION="${ver}" cargo build --locked --release --target aarch64-apple-darwin
+
+      - name: Verify Mach-O arch, version & embedded Info.plist
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          ver="${TAG#v}"
           bin="target/aarch64-apple-darwin/release/nolive"
           archs="$(/usr/bin/lipo -archs "$bin")"
           echo "nolive: ${archs}"
@@ -131,6 +138,10 @@ jobs:
           plist="$(/usr/bin/otool -P "$bin")"
           /usr/bin/grep -q "io.nolive.app" <<< "$plist"
           /usr/bin/grep -q "LSUIElement" <<< "$plist"
+          /usr/bin/grep -Fq "<string>${ver}</string>" <<< "$plist"
+          actual_ver="$("$bin" --version)"
+          echo "version: ${actual_ver}"
+          [ "${actual_ver}" = "nolive ${ver}" ]
 
       - name: Package macOS release archives (tar.gz + NoLive.app zip)
         env:
@@ -149,7 +160,6 @@ jobs:
           /usr/bin/install -m 0755 target/aarch64-apple-darwin/release/nolive "${app_bundle}/Contents/MacOS/nolive"
           /usr/bin/install -m 0644 Info.plist "${app_bundle}/Contents/Info.plist"
           /usr/bin/install -m 0644 assets/AppIcon.icns "${app_bundle}/Contents/Resources/AppIcon.icns"
-          /usr/bin/plutil -replace CFBundleShortVersionString -string "${TAG#v}" "${app_bundle}/Contents/Info.plist"
           /usr/bin/codesign --force --deep --sign - "${app_bundle}"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${app_bundle}" "dist/NoLive-${TAG}-macos-arm64.zip"
 
