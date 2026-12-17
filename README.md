@@ -2,28 +2,33 @@
   <img src="assets/icon.png" alt="NoLive App Icon" width="112">
 </p>
 
-# NoLive
-
-**Hide macOS 27.3+ Protection Override Live Activities and the persistent fallback menu bar icon natively in Rust + Objective-C.**
-
-Self-contained, **rootless**, NO **Full Disk Access**, NO **SIP** changes, no screen-capture overlays!
+<h1 align="center">NoLive</h1>
 
 <p align="center">
-  <img src="assets/liveactivities_icons.png" alt="macOS 27.3 native Now Playing pill (left) and Protection Override Live Activity pill (right)" width="420">
+  <strong>Hide macOS Protection Override Live Activities and their persistent menu bar icon natively.</strong>
   <br>
-  <sub>Hides the persistent Protection Override Live Activity pill (right) and its fallback menu bar icon—while keeping native Now Playing (left), Focus / Do Not Disturb, Spotlight, Clock → Notification Center, and all other Live Activities completely untouched.</sub>
+  <sub>Rootless · No Full Disk Access · No Accessibility · No SIP changes · Fast · Lightweight · Secure </sub>
 </p>
 
-- **Native everything, minimal intrusion:** Updates macOS's built-in Control Center allowlist via `CFPreferences` instead of locking down the menu bar or faking system UI keeping Now Playing, Focus, Spotlight, VPN, Time Machine, Clock → Notification Center, and other Live Activities **100% native** and resilient across macOS updates.
-- **Scoped Permissions & no Accessibility:** `nolive grant` uses scoped single-file/folder access so no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
-- **Tiny & event-driven:** Single 0.4MB Rust + Objective-C binary with zero polling subprocesses.
-- **Clean stop & uninstall:** Stop anytime with `nolive stop`, or restore macOS defaults cleanly with `nolive uninstall`.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Before</strong><br>
+      <img src="assets/liveactivities_icons.png" alt="macOS 27.3 Now Playing pill next to the persistent Protection Override pill" width="380"><br>
+      <sub>Protection Override pill</sub>
+    </td>
+    <td align="center" width="50%">
+      <strong>After</strong><br>
+      <img src="assets/now_playing.png" alt="Native macOS 27 Now Playing popover with Protection Override icon hidden" width="380"><br>
+      <sub>Indicator hidden, Now Playing intact</sub>
+    </td>
+  </tr>
+</table>
 
-<p align="center">
-  <img src="assets/now_playing.png" alt="Native macOS 27 Now Playing Live Activity popover with Protection Override icon hidden" width="420">
-  <br>
-  <sub>Native macOS 27 Now Playing Live Activity & popover — stays 100% native with the Protection Override pill and fallback menu bar icon gone.</sub>
-</p>
+- **Native menu bar:** Updates Control Center's built-in allowlist via `CFPreferences` with no overlays or UI hacks.
+- **Scoped permissions:** `nolive grant` requests single-file/folder access only: no `sudo`, no Full Disk Access, survives rebuilds.
+- **Tiny & event-driven:** Single 0.4MB Rust + Objective-C binary; zero polling subprocesses, zero wakeups while locked.
+- **Cleanly reversible:** Pause anytime with `nolive stop`, or restore macOS defaults with `nolive uninstall`.
 
 ---
 
