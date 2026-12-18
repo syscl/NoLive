@@ -30,12 +30,13 @@ static const int kSandboxCheckNoReport = 0x40000000;
 
 static const uint64_t kAllowlistPeriodicMs = 30000;
 static const uint64_t kAllowlistPeriodicLeewayMs = 5000;
-static const uint64_t kLivePeriodicMs = 20000;
-static const uint64_t kLivePeriodicLeewayMs = 5000;
+static const uint64_t kLivePeriodicMs = 5000;
+static const uint64_t kLivePeriodicLeewayMs = 200;
 static const uint64_t kOneshotLeewayMs = 15;
 static const uint64_t kSelfWriteGraceMs = 250;
 
 static CFStringRef const kUniversalAccessDomain = CFSTR("com.apple.universalaccess");
+static char liveStateObservation;
 static CFStringRef const kDisplayInUseStateKey = CFSTR("DisplayInUseState");
 static CFStringRef const kHiddenClientsKey = CFSTR("APIUsageLiveActivityHiddenClients");
 static CFStringRef const kTrackedApplicationsKey = CFSTR("trackedApplications");
@@ -879,6 +880,8 @@ static void timer_disarm(dispatch_source_t timer) {
 @property (nonatomic, assign) BOOL loggedUniversalAccessDenied;
 @property (nonatomic, strong, nullable) dispatch_source_t liveSweepTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t livePeriodicTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t livePrefsSource;
+@property (nonatomic, strong, nullable) NSUserDefaults *clientDefaults;
 @property (nonatomic, assign) BOOL livePeriodicPaused;
 @property (nonatomic, assign) uint64_t liveSelfWriteUntilMs;
 
@@ -1056,6 +1059,7 @@ static void timer_disarm(dispatch_source_t timer) {
         self.allowlistDirVnodeSource,
         self.liveSweepTimer,
         self.livePeriodicTimer,
+        self.livePrefsSource,
     };
     for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
         if (sources[i]) {
@@ -1069,6 +1073,10 @@ static void timer_disarm(dispatch_source_t timer) {
     self.allowlistDirVnodeSource = nil;
     self.liveSweepTimer = nil;
     self.livePeriodicTimer = nil;
+    self.livePrefsSource = nil;
+    [self.clientDefaults removeObserver:self forKeyPath:(__bridge NSString *)kDisplayInUseStateKey
+                               context:&liveStateObservation];
+    self.clientDefaults = nil;
 
     if (self.controlCenterScopedURL) {
         [self.controlCenterScopedURL stopAccessingSecurityScopedResource];
@@ -1226,8 +1234,18 @@ static void timer_disarm(dispatch_source_t timer) {
     }
     self.loggedUniversalAccessDenied = NO;
 
+    if (!self.clientDefaults) {
+        self.clientDefaults = [[NSUserDefaults alloc] initWithSuiteName:(__bridge NSString *)kUniversalAccessDomain];
+        [self.clientDefaults addObserver:self forKeyPath:(__bridge NSString *)kDisplayInUseStateKey
+                                options:0 context:&liveStateObservation];
+    }
+    [self watchLivePreferences];
     // Skip LaunchServices friendly-name lookups unless actually hiding & logging.
     NSDictionary<NSString *, NSString *> *clients = collect_detected_clients(NO);
+    if (self.verbose) {
+        [self logInfo:[NSString stringWithFormat:@"%.3f sweep %s count=%lu",
+            NSDate.date.timeIntervalSince1970, nolive_sweep_reason_name(reason), (unsigned long)clients.count]];
+    }
     NSUInteger hiddenNow = 0;
 
     for (NSString *clientID in clients) {
@@ -1273,6 +1291,89 @@ static void timer_disarm(dispatch_source_t timer) {
     }
 }
 
+// Observe the preference itself: cross-process changes can be available
+// before cfprefsd flushes the plist. Always drive the FSM on the main queue.
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                       change:(NSDictionary *)change context:(void *)context {
+    if (context != &liveStateObservation) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.running && object == self.clientDefaults) {
+            [self triggerDebouncedLiveSweep:kSweepReasonClientState];
+        }
+    });
+}
+
+// Only on tap registration: DisplayInUseState can lag the actual client by
+// seconds. Use metadata for enabled, modifying third-party taps in this
+// session. Never install a tap, inspect events, or guess a helper's path.
+- (void)checkActiveTapOwners {
+    if (!self.running || nolive_sweep_fsm_is_locked(self.sweepFsm) ||
+        !universalaccess_writable_silent()) return;
+    const LibAccessibilityAPI *api = lib_accessibility_api();
+    if (!api->get_hidden || !api->set_hidden) return;
+    CGEventTapInformation taps[128];
+    uint32_t count = 0;
+    if (CGGetEventTapList(128, taps, &count) != kCGErrorSuccess) return;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    BOOL changed = NO;
+    for (uint32_t i = 0; i < MIN(count, 128u); ++i) {
+        if (!taps[i].enabled || taps[i].options != kCGEventTapOptionDefault ||
+            taps[i].tappingProcess <= 0) continue;
+        NSRunningApplication *app = [NSRunningApplication
+            runningApplicationWithProcessIdentifier:taps[i].tappingProcess];
+        NSString *bid = app.bundleIdentifier;
+        if (!bid.length || [bid hasPrefix:@"com.apple."] || [seen containsObject:bid]) continue;
+        [seen addObject:bid];
+        CFStringRef client = (__bridge CFStringRef)bid;
+        if (api->get_hidden(client)) continue;
+        if (api->set_hidden(client, true)) {
+            changed = YES;
+            self.liveSelfWriteUntilMs = monotonic_now_ms() + kSelfWriteGraceMs;
+            if (self.verbose) [self logInfo:[NSString stringWithFormat:
+                @"%.3f registered client %@ [activeTap]", NSDate.date.timeIntervalSince1970, bid]];
+        }
+    }
+    if (changed) {
+        uint8_t flags = is_screen_currently_locked() ? kFsmEvFlagScreenLocked : 0;
+        [self stepAllowlistEventKind:kFsmEvLiveActivitiesHidden reason:0 flags:flags failedOp:0 token:0];
+    }
+}
+
+// App launch and event taps can precede DisplayInUseState, or never fire
+// for an already running client. Watch only the file covered by the grant.
+- (void)watchLivePreferences {
+    if (self.livePrefsSource || !self.running) return;
+    int fd = open(universalaccess_plist_path().fileSystemRepresentation,
+                  O_EVTONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return; // A later sweep retries if the file is being replaced.
+    unsigned long replaced = DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_REVOKE;
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE,
+        (uintptr_t)fd, replaced | DISPATCH_VNODE_WRITE, dispatch_get_main_queue());
+    if (!source) {
+        close(fd);
+        return;
+    }
+    __weak NoLiveDaemonController *weakSelf = self;
+    dispatch_source_set_event_handler(source, ^{
+        NoLiveDaemonController *s = weakSelf;
+        if (!s.running || !s.livePrefsSource) return;
+        // cfprefsd normally replaces the inode atomically. Reattach before
+        // reading, so updates during a sweep cannot fall through the gap.
+        if (dispatch_source_get_data(s.livePrefsSource) & replaced) {
+            dispatch_source_cancel(s.livePrefsSource);
+            s.livePrefsSource = nil;
+            [s watchLivePreferences];
+        }
+        [s triggerDebouncedLiveSweep:kSweepReasonVnode];
+    });
+    dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+    self.livePrefsSource = source;
+    dispatch_resume(source);
+}
+
 - (void)installLiveActivityNotifyWatcher {
     __weak NoLiveDaemonController *weakSelf = self;
     int token = NOTIFY_TOKEN_INVALID;
@@ -1283,6 +1384,7 @@ static void timer_disarm(dispatch_source_t timer) {
                                      (void)t;
                                      NoLiveDaemonController *s = weakSelf;
                                      if (!s || !s.running) return;
+                                     [s checkActiveTapOwners];
                                      [s triggerDebouncedLiveSweep:kSweepReasonEventTapAdded];
                                      if (nolive_allowlist_fsm_wants_vnode_io(s.allowlistFsm)) {
                                          uint8_t flags = is_screen_currently_locked()

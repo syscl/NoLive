@@ -27,7 +27,7 @@
 
 - **Native menu bar:** Updates Control Center's built-in allowlist via `CFPreferences` with no overlays or UI hacks.
 - **Scoped permissions:** `nolive grant` requests single-file/folder access only: no `sudo`, no Full Disk Access, survives rebuilds.
-- **Tiny & event-driven:** Single 0.4MB Rust + Objective-C binary; zero polling subprocesses, zero wakeups while locked.
+- **Tiny & event-driven:** Single 0.4MB Rust + Objective-C binary; no polling subprocesses. Periodic sweeps pause while locked.
 - **Cleanly reversible:** Pause anytime with `nolive stop`, or restore macOS defaults with `nolive uninstall`.
 
 ---
@@ -105,7 +105,9 @@ On macOS 27.3+ (verified through 27.4 beta), apps granted **System & App Protect
 
 Inspecting `/System/Library/LaunchAgents/com.apple.accessibility.AXVisualSupportAgent.plist` and disassembling `/usr/lib/libAccessibility.dylib` (`_AXAPIUsageSetLiveActivityHiddenForClient` → `_AXAPIUsageUpdateLiveActivityHiddenClients`) showed that Apple's opt-out API reads/writes `APIUsageLiveActivityHiddenClients` in `com.apple.universalaccess` via `CFPreferences` and posts `com.apple.accessibility.api-usage.live-activity-hidden-clients.changed`.
 
-`NoLive` watches `com.apple.coregraphics.eventTapAdded` + `NSWorkspaceDidLaunchApplicationNotification` (with a low-power 10s fallback) to auto-hide newly active Protection Override apps, and verifies persistence in a fresh child process to catch silent `cfprefsd` rejections when run from an unprivileged terminal/IDE.
+NoLive checks for new clients at app launch, when an event tap is added, and when the active client list (`DisplayInUseState`) or its preferences file changes. It retries after 500 ms and 2 s and runs a fallback check every 5 s while unlocked.
+
+When a tap is added, NoLive checks the owners of enabled, non-listen-only event taps using `CGGetEventTapList`. This can identify a bundle before macOS publishes it in the active client list. NoLive skips Apple bundle IDs and owners without a bundle ID on this path. It reads registration metadata without installing an event tap or reading input. A brief indicator may still appear, especially for clients that rely on the preferences update.
 
 ### 2. Hiding the Permanent Fallback Menu Bar Icon (Control Center `trackedApplications`)
 

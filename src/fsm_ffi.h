@@ -165,6 +165,7 @@ typedef enum {
     kSweepReasonVnode = 7,
     kSweepReasonPeriodic = 8,
     kSweepReasonHiddenClientsChanged = 9,
+    kSweepReasonClientState = 10,
 } NoLiveSweepReason;
 
 typedef struct {
