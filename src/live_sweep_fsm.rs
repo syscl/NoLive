@@ -169,6 +169,7 @@ impl LiveSweepFsm {
     /// Called when the single reusable sweep timer fires at `now_ms`.
     pub fn on_timer_fired(&mut self, now_ms: u64) -> SweepAction {
         if self.locked {
+            self.immediate_due_ms = None;
             self.fast_due_ms = None;
             self.followup_due_ms = None;
             self.pending_reason = None;

@@ -30,13 +30,15 @@ static const int kSandboxCheckNoReport = 0x40000000;
 
 static const uint64_t kAllowlistPeriodicMs = 30000;
 static const uint64_t kAllowlistPeriodicLeewayMs = 5000;
-static const uint64_t kLivePeriodicMs = 5000;
-static const uint64_t kLivePeriodicLeewayMs = 200;
+static const uint64_t kLivePeriodicMs = 20000;
+static const uint64_t kLivePeriodicLeewayMs = 5000;
 static const uint64_t kOneshotLeewayMs = 15;
 static const uint64_t kSelfWriteGraceMs = 250;
 
-static CFStringRef const kUniversalAccessDomain = CFSTR("com.apple.universalaccess");
+// KVO context for DisplayInUseState on the universal access suite.
 static char liveStateObservation;
+
+static CFStringRef const kUniversalAccessDomain = CFSTR("com.apple.universalaccess");
 static CFStringRef const kDisplayInUseStateKey = CFSTR("DisplayInUseState");
 static CFStringRef const kHiddenClientsKey = CFSTR("APIUsageLiveActivityHiddenClients");
 static CFStringRef const kTrackedApplicationsKey = CFSTR("trackedApplications");
@@ -1329,9 +1331,9 @@ static void timer_disarm(dispatch_source_t timer) {
         [seen addObject:bid];
         CFStringRef client = (__bridge CFStringRef)bid;
         if (api->get_hidden(client)) continue;
+        self.liveSelfWriteUntilMs = monotonic_now_ms() + kSelfWriteGraceMs;
         if (api->set_hidden(client, true)) {
             changed = YES;
-            self.liveSelfWriteUntilMs = monotonic_now_ms() + kSelfWriteGraceMs;
             if (self.verbose) [self logInfo:[NSString stringWithFormat:
                 @"%.3f registered client %@ [activeTap]", NSDate.date.timeIntervalSince1970, bid]];
         }
@@ -1367,6 +1369,10 @@ static void timer_disarm(dispatch_source_t timer) {
             s.livePrefsSource = nil;
             [s watchLivePreferences];
         }
+        // Our own hidden-client writes rewrite this file too. Skip them after
+        // reattaching; genuine client updates still arrive through the
+        // DisplayInUseState observer, which NoLive never writes.
+        if (monotonic_now_ms() < s.liveSelfWriteUntilMs) return;
         [s triggerDebouncedLiveSweep:kSweepReasonVnode];
     });
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });

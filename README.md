@@ -105,9 +105,11 @@ On macOS 27.3+ (verified through 27.4 beta), apps granted **System & App Protect
 
 Inspecting `/System/Library/LaunchAgents/com.apple.accessibility.AXVisualSupportAgent.plist` and disassembling `/usr/lib/libAccessibility.dylib` (`_AXAPIUsageSetLiveActivityHiddenForClient` → `_AXAPIUsageUpdateLiveActivityHiddenClients`) showed that Apple's opt-out API reads/writes `APIUsageLiveActivityHiddenClients` in `com.apple.universalaccess` via `CFPreferences` and posts `com.apple.accessibility.api-usage.live-activity-hidden-clients.changed`.
 
-NoLive checks for new clients at app launch, when an event tap is added, and when the active client list (`DisplayInUseState`) or its preferences file changes. It retries after 500 ms and 2 s and runs a fallback check every 5 s while unlocked.
+NoLive checks for new clients at app launch, when an event tap is added, and when the active client list (`DisplayInUseState`) or its preferences file changes. It retries after 500 ms and 2 s and runs a fallback check every 20 s while unlocked.
 
 When a tap is added, NoLive checks the owners of enabled, non-listen-only event taps using `CGGetEventTapList`. This can identify a bundle before macOS publishes it in the active client list. NoLive skips Apple bundle IDs and owners without a bundle ID on this path. It reads registration metadata without installing an event tap or reading input. A brief indicator may still appear, especially for clients that rely on the preferences update.
+
+This check is broader than the active client list: any third-party app that owns an enabled, modifying event tap is hidden, even if macOS never showed an indicator for it (for example keyboard remappers or window managers). Such apps then appear in `nolive status`, and `nolive uninstall` restores them along with every other hidden client.
 
 ### 2. Hiding the Permanent Fallback Menu Bar Icon (Control Center `trackedApplications`)
 
