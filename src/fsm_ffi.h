@@ -30,6 +30,9 @@ typedef enum {
     kFsmEvVerifyAfterFlipFired = 13,
     kFsmEvWriteFailed = 14,
     kFsmEvStop = 15,
+    kFsmEvScreenSaverStarted = 16,
+    kFsmEvScreenSaverStopped = 17,
+    kFsmEvHiddenClientsChanged = 18,
 } NoLiveFsmEventKind;
 
 typedef enum {
@@ -46,6 +49,8 @@ typedef enum {
     kFsmReasonPendingRetry = 10,
     kFsmReasonFlipDwell = 11,
     kFsmReasonStop = 12,
+    kFsmReasonScreenSaverStopped = 13,
+    kFsmReasonHiddenClientsChanged = 14,
 } NoLiveFsmReason;
 
 typedef enum {
@@ -156,6 +161,7 @@ typedef enum {
     kSweepReasonScreenUnlocked = 6,
     kSweepReasonVnode = 7,
     kSweepReasonPeriodic = 8,
+    kSweepReasonHiddenClientsChanged = 9,
 } NoLiveSweepReason;
 
 typedef struct {

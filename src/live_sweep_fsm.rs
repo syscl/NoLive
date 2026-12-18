@@ -21,6 +21,7 @@ pub enum SweepReason {
     ScreenUnlocked = 6,
     Vnode = 7,
     Periodic = 8,
+    HiddenClientsChanged = 9,
 }
 
 impl SweepReason {
@@ -35,6 +36,7 @@ impl SweepReason {
             5 => Self::SessionActive,
             6 => Self::ScreenUnlocked,
             7 => Self::Vnode,
+            9 => Self::HiddenClientsChanged,
             _ => Self::Periodic,
         }
     }
@@ -51,6 +53,7 @@ impl SweepReason {
             Self::ScreenUnlocked => c"screenUnlocked",
             Self::Vnode => c"vnode",
             Self::Periodic => c"periodic",
+            Self::HiddenClientsChanged => c"hiddenClientsChanged",
         }
     }
 }

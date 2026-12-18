@@ -123,6 +123,17 @@ static NSString *controlcenter_plist_path(void) {
     return cached;
 }
 
+static NSString *ax_visual_support_anyhost_plist_path(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cached = [NSHomeDirectory()
+            stringByAppendingPathComponent:
+                @"Library/Preferences/com.apple.accessibility.AXVisualSupportAgent.plist"];
+    });
+    return cached;
+}
+
 // ---------------------------------------------------------------------------
 // Stage 1: libAccessibility Private API (Live Activity Opt-Out)
 // ---------------------------------------------------------------------------
@@ -611,24 +622,54 @@ static BOOL write_tracked_apps_pref_data(NSData *data) {
 }
 
 static BOOL has_ax_visual_support_visible_cc_pref(void) {
-    CFPreferencesSynchronize(
-        kAXVisualSupportBundleID, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-    CFPropertyListRef val = CFPreferencesCopyValue(
-        kStatusItemVisibleCCKey,
-        kAXVisualSupportBundleID,
-        kCFPreferencesCurrentUser,
-        kCFPreferencesCurrentHost);
-    if (val) {
-        CFRelease(val);
-        return YES;
+    CFStringRef hosts[2] = {kCFPreferencesCurrentHost, kCFPreferencesAnyHost};
+    for (size_t i = 0; i < 2; ++i) {
+        CFPreferencesSynchronize(kAXVisualSupportBundleID, kCFPreferencesCurrentUser, hosts[i]);
+        CFPropertyListRef val = CFPreferencesCopyValue(
+            kStatusItemVisibleCCKey,
+            kAXVisualSupportBundleID,
+            kCFPreferencesCurrentUser,
+            hosts[i]);
+        if (val) {
+            CFRelease(val);
+            return YES;
+        }
     }
     return NO;
 }
 
-static void set_ax_visual_support_visible_cc_pref(BOOL deleteKey) {
+/// Returns YES if AXVisualSupportAgent wrote `NSStatusItem VisibleCC Item-0 = true`
+/// in AnyHost, which AppKit/AXVisualSupportAgent does every time it recreates its
+/// fallback menu extra after reading our `false` ByHost default.
+static BOOL ax_visual_support_anyhost_is_visible(void) {
+    CFPreferencesSynchronize(
+        kAXVisualSupportBundleID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPropertyListRef val = CFPreferencesCopyValue(
+        kStatusItemVisibleCCKey,
+        kAXVisualSupportBundleID,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyHost);
+    if (!val) return NO;
+    BOOL isTrue = (CFGetTypeID(val) == CFBooleanGetTypeID()) && CFBooleanGetValue((CFBooleanRef)val);
+    CFRelease(val);
+    return isTrue;
+}
+
+static BOOL ax_visual_support_anyhost_writable_silent(void) {
+    NSString *plistPath = ax_visual_support_anyhost_plist_path();
+    int flags = kSandboxFilterPath | kSandboxCheckNoReport;
+    return sandbox_check(getpid(), "file-write-data", flags, plistPath.fileSystemRepresentation) == 0;
+}
+
+/// Sets (or deletes on uninstall) `NSStatusItem VisibleCC Item-0` in both ByHost
+/// (CurrentHost, forcing AXVisualSupportAgent to log & re-write AnyHost on recreate)
+/// and AnyHost (arming our universal zero-permission recreate detector).
+/// Returns YES if the AnyHost write is kernel-permitted and synchronized.
+static BOOL set_ax_visual_support_visible_cc_pref(BOOL deleteKey) {
+    CFPropertyListRef val = deleteKey ? NULL : kCFBooleanFalse;
     CFPreferencesSetValue(
         kStatusItemVisibleCCKey,
-        deleteKey ? NULL : kCFBooleanFalse,
+        val,
         kAXVisualSupportBundleID,
         kCFPreferencesCurrentUser,
         kCFPreferencesCurrentHost);
@@ -636,6 +677,23 @@ static void set_ax_visual_support_visible_cc_pref(BOOL deleteKey) {
         kAXVisualSupportBundleID,
         kCFPreferencesCurrentUser,
         kCFPreferencesCurrentHost);
+
+    if (!ax_visual_support_anyhost_writable_silent()) {
+        return NO;
+    }
+
+    CFPreferencesSetValue(
+        kStatusItemVisibleCCKey,
+        val,
+        kAXVisualSupportBundleID,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyHost);
+    return CFPreferencesSynchronize(
+               kAXVisualSupportBundleID,
+               kCFPreferencesCurrentUser,
+               kCFPreferencesAnyHost)
+        ? YES
+        : NO;
 }
 
 static int32_t query_tracked_app_disallowed(NSString *rawTarget) {
@@ -822,6 +880,7 @@ static void timer_disarm(dispatch_source_t timer) {
 @property (nonatomic, strong, nullable) dispatch_source_t liveSweepTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t livePeriodicTimer;
 @property (nonatomic, assign) BOOL livePeriodicPaused;
+@property (nonatomic, assign) uint64_t liveSelfWriteUntilMs;
 
 // Stage 2: Control Center Allowlist FSM adapter
 @property (nonatomic, assign) NoLiveAllowlistFsm *allowlistFsm;
@@ -849,10 +908,19 @@ static void timer_disarm(dispatch_source_t timer) {
 @property (nonatomic, assign) uint64_t lastControlCenterSize;
 @property (nonatomic, assign) BOOL hasLastControlCenterStat;
 
+// Universal zero-permission detector for AXVisualSupportAgent menu-extra recreation
+@property (nonatomic, assign) BOOL axAnyHostResetVerified;
+@property (nonatomic, assign) uint64_t lastAXAnyHostMtimeSec;
+@property (nonatomic, assign) uint64_t lastAXAnyHostMtimeNsec;
+@property (nonatomic, assign) uint64_t lastAXAnyHostInode;
+@property (nonatomic, assign) uint64_t lastAXAnyHostSize;
+@property (nonatomic, assign) BOOL hasLastAXAnyHostStat;
+
 // Observers & signals
 @property (nonatomic, strong) NSMutableArray<id> *workspaceObservers;
 @property (nonatomic, strong) NSMutableArray<id> *distributedObservers;
 @property (nonatomic, assign) int eventTapNotifyToken;
+@property (nonatomic, assign) int hiddenClientsNotifyToken;
 @property (nonatomic, assign) int screenLockNotifyToken;
 @property (nonatomic, assign) int screenUnlockNotifyToken;
 @property (nonatomic, strong, nullable) dispatch_source_t sigintSource;
@@ -890,6 +958,7 @@ static void timer_disarm(dispatch_source_t timer) {
     _workspaceObservers = [NSMutableArray array];
     _distributedObservers = [NSMutableArray array];
     _eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
+    _hiddenClientsNotifyToken = NOTIFY_TOKEN_INVALID;
     _screenLockNotifyToken = NOTIFY_TOKEN_INVALID;
     _screenUnlockNotifyToken = NOTIFY_TOKEN_INVALID;
     return self;
@@ -1010,10 +1079,16 @@ static void timer_disarm(dispatch_source_t timer) {
         self.universalAccessScopedURL = nil;
     }
     self.hasLastControlCenterStat = NO;
+    self.axAnyHostResetVerified = NO;
+    self.hasLastAXAnyHostStat = NO;
 
     if (self.eventTapNotifyToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(self.eventTapNotifyToken);
         self.eventTapNotifyToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (self.hiddenClientsNotifyToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(self.hiddenClientsNotifyToken);
+        self.hiddenClientsNotifyToken = NOTIFY_TOKEN_INVALID;
     }
     if (self.screenLockNotifyToken != NOTIFY_TOKEN_INVALID) {
         notify_cancel(self.screenLockNotifyToken);
@@ -1158,6 +1233,7 @@ static void timer_disarm(dispatch_source_t timer) {
     for (NSString *clientID in clients) {
         CFStringRef cfID = (__bridge CFStringRef)clientID;
         if (!api->get_hidden(cfID)) {
+            self.liveSelfWriteUntilMs = monotonic_now_ms() + kSelfWriteGraceMs;
             if (api->set_hidden(cfID, true)) {
                 hiddenNow += 1;
                 if (self.verbose) {
@@ -1174,6 +1250,7 @@ static void timer_disarm(dispatch_source_t timer) {
     if (selfID.length > 0) {
         CFStringRef cfSelf = (__bridge CFStringRef)selfID;
         if (!api->get_hidden(cfSelf)) {
+            self.liveSelfWriteUntilMs = monotonic_now_ms() + kSelfWriteGraceMs;
             if (api->set_hidden(cfSelf, true)) {
                 hiddenNow += 1;
                 [self logInfo:[NSString stringWithFormat:@"auto-hid Live Activity for self (%@)", selfID]];
@@ -1219,6 +1296,32 @@ static void timer_disarm(dispatch_source_t timer) {
                                  }) == NOTIFY_STATUS_OK) {
         self.eventTapNotifyToken = token;
     }
+
+    int hiddenToken = NOTIFY_TOKEN_INVALID;
+    if (notify_register_dispatch(
+            "com.apple.accessibility.api-usage.live-activity-hidden-clients.changed",
+            &hiddenToken,
+            dispatch_get_main_queue(),
+            ^(int t) {
+                (void)t;
+                NoLiveDaemonController *s = weakSelf;
+                if (!s || !s.running) return;
+                if (monotonic_now_ms() < s.liveSelfWriteUntilMs) {
+                    return;
+                }
+                [s triggerDebouncedLiveSweep:kSweepReasonHiddenClientsChanged];
+                if (nolive_allowlist_fsm_wants_vnode_io(s.allowlistFsm)) {
+                    uint8_t flags = is_screen_currently_locked()
+                        ? kFsmEvFlagScreenLocked : 0;
+                    [s stepAllowlistEventKind:kFsmEvHiddenClientsChanged
+                                       reason:0
+                                        flags:flags
+                                     failedOp:0
+                                        token:0];
+                }
+            }) == NOTIFY_STATUS_OK) {
+        self.hiddenClientsNotifyToken = hiddenToken;
+    }
 }
 
 // MARK: - Stage 2 Control Center Allowlist Adapter (Driven by Rust AllowlistFsm)
@@ -1245,7 +1348,11 @@ static void timer_disarm(dispatch_source_t timer) {
     BOOL ok = write_tracked_apps_pref_data(updated);
     if (ok) {
         if (op == TrackedAppsOpDisallow && self.excludesAXVisualSupport) {
-            set_ax_visual_support_visible_cc_pref(NO);
+            BOOL anyHostOK = set_ax_visual_support_visible_cc_pref(NO);
+            self.axAnyHostResetVerified = anyHostOK;
+            if (!anyHostOK) {
+                [self recordAXAnyHostPlistStat];
+            }
         }
         [self recordControlCenterPlistStat];
         if (outDidChange) *outDidChange = YES;
@@ -1401,7 +1508,7 @@ static void timer_disarm(dispatch_source_t timer) {
     BOOL locked = is_screen_currently_locked();
     BOOL axVisible =
         (ccGranted && !locked && nolive_allowlist_fsm_needs_ax_for_check(self.allowlistFsm, allowFlip))
-            ? is_ax_visual_support_icon_visible()
+            ? ([self isAXVisualSupportMenuExtraRecreated] || is_ax_visual_support_icon_visible())
             : NO;
 
     uint8_t flags = (allowFlip ? kFsmEvFlagAllowLiveFlip : 0) |
@@ -1476,7 +1583,9 @@ static void timer_disarm(dispatch_source_t timer) {
         return;
     }
     BOOL plistChanged = [self controlCenterPlistStatChanged];
-    BOOL axVisible = ccGranted ? is_ax_visual_support_icon_visible() : NO;
+    BOOL axVisible = ccGranted
+        ? ([self isAXVisualSupportMenuExtraRecreated] || is_ax_visual_support_icon_visible())
+        : NO;
 
     uint8_t flags = (ccGranted ? kFsmEvFlagCcGranted : 0) |
                     (plistChanged ? kFsmEvFlagPlistChanged : 0) |
@@ -1511,6 +1620,39 @@ static void timer_disarm(dispatch_source_t timer) {
            (uint64_t)st.st_mtimespec.tv_nsec != self.lastControlCenterMtimeNsec ||
            (uint64_t)st.st_ino != self.lastControlCenterInode ||
            (uint64_t)st.st_size != self.lastControlCenterSize;
+}
+
+- (void)recordAXAnyHostPlistStat {
+    struct stat st;
+    if (stat(ax_visual_support_anyhost_plist_path().fileSystemRepresentation, &st) == 0) {
+        self.lastAXAnyHostMtimeSec = (uint64_t)st.st_mtimespec.tv_sec;
+        self.lastAXAnyHostMtimeNsec = (uint64_t)st.st_mtimespec.tv_nsec;
+        self.lastAXAnyHostInode = (uint64_t)st.st_ino;
+        self.lastAXAnyHostSize = (uint64_t)st.st_size;
+        self.hasLastAXAnyHostStat = YES;
+    } else {
+        self.hasLastAXAnyHostStat = NO;
+    }
+}
+
+- (BOOL)axAnyHostPlistStatChanged {
+    struct stat st;
+    if (stat(ax_visual_support_anyhost_plist_path().fileSystemRepresentation, &st) != 0) {
+        return NO;
+    }
+    if (!self.hasLastAXAnyHostStat) return NO;
+    return (uint64_t)st.st_mtimespec.tv_sec != self.lastAXAnyHostMtimeSec ||
+           (uint64_t)st.st_mtimespec.tv_nsec != self.lastAXAnyHostMtimeNsec ||
+           (uint64_t)st.st_ino != self.lastAXAnyHostInode ||
+           (uint64_t)st.st_size != self.lastAXAnyHostSize;
+}
+
+- (BOOL)isAXVisualSupportMenuExtraRecreated {
+    if (!self.excludesAXVisualSupport) return NO;
+    if (self.axAnyHostResetVerified) {
+        return ax_visual_support_anyhost_is_visible();
+    }
+    return self.hasLastAXAnyHostStat && [self axAnyHostPlistStatChanged];
 }
 
 - (void)installAllowlistDirVnodeWatcher {
@@ -1566,6 +1708,23 @@ static void timer_disarm(dispatch_source_t timer) {
     if (!self.running) return;
     [self stepAllowlistEventKind:kFsmEvScreenUnlocked reason:0 flags:0 failedOp:0 token:0];
     [self applySweepAction:nolive_sweep_fsm_screen_unlocked(self.sweepFsm, monotonic_now_ms())];
+}
+
+- (void)handleScreenSaverStarted {
+    if (!self.running) return;
+    [self applySweepAction:nolive_sweep_fsm_screen_locked(self.sweepFsm)];
+    uint8_t flags = controlcenter_access_granted_silent() ? kFsmEvFlagCcGranted : 0;
+    [self stepAllowlistEventKind:kFsmEvScreenSaverStarted reason:0 flags:flags failedOp:0 token:0];
+}
+
+- (void)handleScreenSaverStopped {
+    if (!self.running) return;
+    BOOL locked = is_screen_currently_locked();
+    uint8_t flags = locked ? kFsmEvFlagScreenLocked : 0;
+    [self stepAllowlistEventKind:kFsmEvScreenSaverStopped reason:0 flags:flags failedOp:0 token:0];
+    if (!locked) {
+        [self applySweepAction:nolive_sweep_fsm_screen_unlocked(self.sweepFsm, monotonic_now_ms())];
+    }
 }
 
 - (void)handleResumeEvent:(NoLiveFsmEventKind)evKind sweepReason:(NoLiveSweepReason)sweepReason {
@@ -1650,6 +1809,26 @@ static void timer_disarm(dispatch_source_t timer) {
         if (s && s.running) [s handleScreenUnlocked];
     }];
     [self.distributedObservers addObject:unlockObs];
+
+    id ssStartObs = [dnc addObserverForName:@"com.apple.screensaver.didstart"
+                                     object:nil
+                                      queue:[NSOperationQueue mainQueue]
+                                 usingBlock:^(NSNotification *note) {
+        (void)note;
+        NoLiveDaemonController *s = weakSelf;
+        if (s && s.running) [s handleScreenSaverStarted];
+    }];
+    [self.distributedObservers addObject:ssStartObs];
+
+    id ssStopObs = [dnc addObserverForName:@"com.apple.screensaver.didstop"
+                                    object:nil
+                                     queue:[NSOperationQueue mainQueue]
+                                usingBlock:^(NSNotification *note) {
+        (void)note;
+        NoLiveDaemonController *s = weakSelf;
+        if (s && s.running) [s handleScreenSaverStopped];
+    }];
+    [self.distributedObservers addObject:ssStopObs];
 
     int unlockToken = NOTIFY_TOKEN_INVALID;
     if (notify_register_dispatch("com.apple.sessionagent.screenIsUnlocked",

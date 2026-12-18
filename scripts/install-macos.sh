@@ -144,20 +144,126 @@ build_from_source() {
   fi
 }
 
+CLI_LINK_PATH=""
+CLI_IN_PATH=0
+
+path_contains() {
+  case ":${PATH:-}:" in
+    *":$1:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+rc_has_dir() {
+  local rc="$1" dir="$2"
+  [ -f "$rc" ] || return 1
+  if /usr/bin/grep -Fq "$dir" "$rc"; then
+    return 0
+  fi
+  if [ "$dir" = "${HOME}/.local/bin" ]; then
+    # shellcheck disable=SC2016
+    if /usr/bin/grep -Fq '$HOME/.local/bin' "$rc" || \
+       /usr/bin/grep -Fq '${HOME}/.local/bin' "$rc" || \
+       /usr/bin/grep -Fq '~/.local/bin' "$rc"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+ensure_cli_on_path() {
+  local target_dir="$1"
+  if path_contains "$target_dir"; then
+    CLI_IN_PATH=1
+    return 0
+  fi
+  CLI_IN_PATH=0
+
+  local rc_file="" is_fish=0
+  case "${SHELL:-/bin/zsh}" in
+    */zsh)
+      rc_file="${HOME}/.zshrc"
+      ;;
+    */bash)
+      if [ -f "${HOME}/.bash_profile" ] || [ ! -f "${HOME}/.bashrc" ]; then
+        rc_file="${HOME}/.bash_profile"
+      else
+        rc_file="${HOME}/.bashrc"
+      fi
+      ;;
+    */fish)
+      rc_file="${HOME}/.config/fish/config.fish"
+      is_fish=1
+      ;;
+    *)
+      rc_file="${HOME}/.zshrc"
+      ;;
+  esac
+
+  if rc_has_dir "$rc_file" "$target_dir"; then
+    return 0
+  fi
+
+  local rc_dir
+  rc_dir="$(dirname "$rc_file")"
+  if [ ! -d "$rc_dir" ]; then
+    mkdir -p "$rc_dir" 2>/dev/null || return 0
+  fi
+
+  if { [ -e "$rc_file" ] && [ -w "$rc_file" ]; } || { [ ! -e "$rc_file" ] && [ -w "$rc_dir" ]; }; then
+    local display_dir="$target_dir" display_rc="$rc_file"
+    case "$display_dir" in
+      "${HOME}/"*) display_dir="~/${display_dir#${HOME}/}" ;;
+    esac
+    case "$display_rc" in
+      "${HOME}/"*) display_rc="~/${display_rc#${HOME}/}" ;;
+    esac
+
+    if [ "$is_fish" = "1" ]; then
+      if [ "$target_dir" = "${HOME}/.local/bin" ]; then
+        # shellcheck disable=SC2016
+        printf '\n# Added by NoLive\nfish_add_path "$HOME/.local/bin"\n' >> "$rc_file"
+      else
+        printf '\n# Added by NoLive\nfish_add_path "%s"\n' "$target_dir" >> "$rc_file"
+      fi
+    else
+      if [ "$target_dir" = "${HOME}/.local/bin" ]; then
+        # shellcheck disable=SC2016
+        printf '\n# Added by NoLive\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc_file"
+      else
+        # shellcheck disable=SC2016
+        printf '\n# Added by NoLive\nexport PATH="%s:$PATH"\n' "$target_dir" >> "$rc_file"
+      fi
+    fi
+    echo "==> Added ${display_dir} to PATH in ${display_rc} (applies to new Terminal windows)"
+  fi
+}
+
 link_cli() {
-  local target_dir=""
+  local target_dir="" candidate=""
+  # Prefer a writable candidate that is already in PATH so `nolive` works immediately.
   for candidate in /opt/homebrew/bin /usr/local/bin "${HOME}/.local/bin"; do
-    if [ -d "$candidate" ] && [ -w "$candidate" ]; then
+    if [ -d "$candidate" ] && [ -w "$candidate" ] && path_contains "$candidate"; then
       target_dir="$candidate"
       break
     fi
   done
   if [ -z "$target_dir" ]; then
+    for candidate in /opt/homebrew/bin /usr/local/bin "${HOME}/.local/bin"; do
+      if [ -d "$candidate" ] && [ -w "$candidate" ]; then
+        target_dir="$candidate"
+        break
+      fi
+    done
+  fi
+  if [ -z "$target_dir" ]; then
     target_dir="${HOME}/.local/bin"
     mkdir -p "$target_dir"
   fi
-  ln -sf "$APP_BIN" "${target_dir}/nolive"
-  echo "==> Linked CLI: ${target_dir}/nolive -> ${APP_BIN}"
+  CLI_LINK_PATH="${target_dir}/nolive"
+  ln -sf "$APP_BIN" "$CLI_LINK_PATH"
+  echo "==> Linked CLI: ${CLI_LINK_PATH} -> ${APP_BIN}"
+  ensure_cli_on_path "$target_dir"
 }
 
 check_macos_version() {
@@ -232,7 +338,15 @@ do_install() {
   echo ""
   "$APP_BIN" status
   echo ""
-  echo "Done! Run \`nolive grant\` and approve the scoped preferences prompt(s) (no Full Disk Access required)."
+  if [ "$CLI_IN_PATH" = "1" ]; then
+    echo "Done! Run \`nolive grant\` and approve the scoped preferences prompt(s) (no Full Disk Access required)."
+  else
+    local display_bin="${CLI_LINK_PATH:-$APP_BIN}"
+    case "$display_bin" in
+      "${HOME}/"*) display_bin="~/${display_bin#${HOME}/}" ;;
+    esac
+    echo "Done! Run \`${display_bin} grant\` now (or open a new Terminal and run \`nolive grant\`) and approve the scoped preferences prompt(s) (no Full Disk Access required)."
+  fi
 }
 
 do_uninstall() {
