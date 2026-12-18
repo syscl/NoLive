@@ -33,6 +33,8 @@ typedef enum {
     kFsmEvScreenSaverStarted = 16,
     kFsmEvScreenSaverStopped = 17,
     kFsmEvHiddenClientsChanged = 18,
+    kFsmEvWillSleep = 19,
+    kFsmEvScreensDidSleep = 20,
 } NoLiveFsmEventKind;
 
 typedef enum {
@@ -142,6 +144,7 @@ void nolive_allowlist_fsm_free(NoLiveAllowlistFsm *fsm);
 bool nolive_allowlist_fsm_wants_vnode_io(const NoLiveAllowlistFsm *fsm);
 bool nolive_allowlist_fsm_wants_periodic_io(const NoLiveAllowlistFsm *fsm);
 bool nolive_allowlist_fsm_is_check_gen_live(const NoLiveAllowlistFsm *fsm, uint64_t generation);
+bool nolive_allowlist_fsm_is_unlock_probing(const NoLiveAllowlistFsm *fsm);
 bool nolive_allowlist_fsm_needs_ax_for_check(const NoLiveAllowlistFsm *fsm, bool allow_live_flip);
 bool nolive_allowlist_fsm_is_session_live(const NoLiveAllowlistFsm *fsm, uint64_t session_id);
 NoLiveFsmActions nolive_allowlist_fsm_step(NoLiveAllowlistFsm *fsm, NoLiveFsmEvent ev);

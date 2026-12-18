@@ -1506,10 +1506,14 @@ static void timer_disarm(dispatch_source_t timer) {
 
     BOOL ccGranted = controlcenter_access_granted_silent();
     BOOL locked = is_screen_currently_locked();
-    BOOL axVisible =
-        (ccGranted && !locked && nolive_allowlist_fsm_needs_ax_for_check(self.allowlistFsm, allowFlip))
-            ? ([self isAXVisualSupportMenuExtraRecreated] || is_ax_visual_support_icon_visible())
-            : NO;
+    BOOL axVisible = NO;
+    if (ccGranted && !locked) {
+        if (nolive_allowlist_fsm_is_unlock_probing(self.allowlistFsm)) {
+            axVisible = [self isAXVisualSupportMenuExtraRecreated];
+        } else if (nolive_allowlist_fsm_needs_ax_for_check(self.allowlistFsm, allowFlip)) {
+            axVisible = [self isAXVisualSupportMenuExtraRecreated] || is_ax_visual_support_icon_visible();
+        }
+    }
 
     uint8_t flags = (allowFlip ? kFsmEvFlagAllowLiveFlip : 0) |
                     (ccGranted ? kFsmEvFlagCcGranted : 0) |
@@ -1727,13 +1731,24 @@ static void timer_disarm(dispatch_source_t timer) {
     }
 }
 
+- (void)handleSleepEvent:(NoLiveFsmEventKind)evKind {
+    if (!self.running) return;
+    [self applySweepAction:nolive_sweep_fsm_screen_locked(self.sweepFsm)];
+    uint8_t flags = controlcenter_access_granted_silent() ? kFsmEvFlagCcGranted : 0;
+    [self stepAllowlistEventKind:evKind reason:0 flags:flags failedOp:0 token:0];
+}
+
 - (void)handleResumeEvent:(NoLiveFsmEventKind)evKind sweepReason:(NoLiveSweepReason)sweepReason {
     if (!self.running) return;
     BOOL locked = is_screen_currently_locked();
     uint8_t flags = locked ? kFsmEvFlagScreenLocked : 0;
     [self stepAllowlistEventKind:evKind reason:0 flags:flags failedOp:0 token:0];
     if (!locked) {
-        [self triggerDebouncedLiveSweep:sweepReason];
+        if (nolive_sweep_fsm_is_locked(self.sweepFsm)) {
+            [self applySweepAction:nolive_sweep_fsm_screen_unlocked(self.sweepFsm, monotonic_now_ms())];
+        } else {
+            [self triggerDebouncedLiveSweep:sweepReason];
+        }
     }
 }
 
@@ -1743,6 +1758,8 @@ static void timer_disarm(dispatch_source_t timer) {
 
     NSArray<NSNotificationName> *names = @[
         NSWorkspaceDidLaunchApplicationNotification,
+        NSWorkspaceWillSleepNotification,
+        NSWorkspaceScreensDidSleepNotification,
         NSWorkspaceDidWakeNotification,
         NSWorkspaceScreensDidWakeNotification,
         NSWorkspaceSessionDidBecomeActiveNotification
@@ -1755,7 +1772,11 @@ static void timer_disarm(dispatch_source_t timer) {
                              usingBlock:^(NSNotification *note) {
             NoLiveDaemonController *s = weakSelf;
             if (!s || !s.running) return;
-            if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
+            if ([note.name isEqualToString:NSWorkspaceWillSleepNotification]) {
+                [s handleSleepEvent:kFsmEvWillSleep];
+            } else if ([note.name isEqualToString:NSWorkspaceScreensDidSleepNotification]) {
+                [s handleSleepEvent:kFsmEvScreensDidSleep];
+            } else if ([note.name isEqualToString:NSWorkspaceDidWakeNotification]) {
                 [s handleResumeEvent:kFsmEvWake sweepReason:kSweepReasonWake];
             } else if ([note.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
                 [s handleResumeEvent:kFsmEvScreensWake sweepReason:kSweepReasonScreensWake];
