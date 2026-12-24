@@ -105,7 +105,9 @@ On macOS 27.3+ (verified through 27.4 beta), apps granted **System & App Protect
 
 Inspecting `/System/Library/LaunchAgents/com.apple.accessibility.AXVisualSupportAgent.plist` and disassembling `/usr/lib/libAccessibility.dylib` (`_AXAPIUsageSetLiveActivityHiddenForClient` → `_AXAPIUsageUpdateLiveActivityHiddenClients`) showed that Apple's opt-out API reads/writes `APIUsageLiveActivityHiddenClients` in `com.apple.universalaccess` via `CFPreferences` and posts `com.apple.accessibility.api-usage.live-activity-hidden-clients.changed`.
 
-`NoLive` watches `com.apple.coregraphics.eventTapAdded` + `NSWorkspaceDidLaunchApplicationNotification` (with a low-power 10s fallback) to auto-hide newly active Protection Override apps, and verifies persistence in a fresh child process to catch silent `cfprefsd` rejections when run from an unprivileged terminal/IDE.
+`NoLive` watches `com.apple.coregraphics.eventTapAdded`, cross-process `NSUserDefaults` KVO on `DisplayInUseState` (paused while locked), and `NSWorkspaceDidLaunchApplicationNotification` (with a low-power 20s unlocked fallback) to auto-hide newly active Protection Override apps, and verifies persistence in a fresh child process to catch silent `cfprefsd` rejections when run from an unprivileged terminal/IDE.
+
+Because `AXVisualSupportAgent` debounces `DisplayInUseState` writes for 10s while showing the Live Activity immediately, `NoLive` also queries `CGGetEventTapList` on `eventTapAdded` (metadata only—no tap installed, no input read) to opt out enabled, modifying non-self third-party event tap owners right away; any such apps appear in `nolive status` and can be restored with `nolive show` or `nolive uninstall`.
 
 ### 2. Hiding the Permanent Fallback Menu Bar Icon (Control Center `trackedApplications`)
 

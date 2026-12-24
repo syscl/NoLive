@@ -3,7 +3,8 @@
 //!
 //! Coalesces burst triggers (`eventTapAdded`, `appLaunch`, duplicate BSD + DNC
 //! unlock notifications, wake storms) into at most two clean sweeps (+500ms and
-//! +2000ms) using a single reusable timer, and pauses periodic sweeps while the
+//! +2000ms) using a single reusable timer, runs an immediate sweep when
+//! `DisplayInUseState` updates (`ClientState`), and pauses sweeps while the
 //! screen is locked.
 
 pub const SWEEP_FAST_DELAY_MS: u64 = 500;
@@ -22,6 +23,7 @@ pub enum SweepReason {
     Vnode = 7,
     Periodic = 8,
     HiddenClientsChanged = 9,
+    ClientState = 10,
 }
 
 impl SweepReason {
@@ -37,6 +39,7 @@ impl SweepReason {
             6 => Self::ScreenUnlocked,
             7 => Self::Vnode,
             9 => Self::HiddenClientsChanged,
+            10 => Self::ClientState,
             _ => Self::Periodic,
         }
     }
@@ -54,6 +57,7 @@ impl SweepReason {
             Self::Vnode => c"vnode",
             Self::Periodic => c"periodic",
             Self::HiddenClientsChanged => c"hiddenClientsChanged",
+            Self::ClientState => c"clientState",
         }
     }
 }
@@ -85,6 +89,8 @@ impl Default for SweepAction {
 #[derive(Debug, Default)]
 pub struct LiveSweepFsm {
     locked: bool,
+    /// Deadline of an immediate next-turn sweep (armed only on `ClientState`), if pending.
+    immediate_due_ms: Option<u64>,
     /// Deadline of the fast (+500ms) sweep, if armed.
     fast_due_ms: Option<u64>,
     /// Deadline of the follow-up (+2000ms) sweep, if armed.
@@ -103,6 +109,7 @@ impl LiveSweepFsm {
 
     pub fn on_screen_locked(&mut self) -> SweepAction {
         self.locked = true;
+        self.immediate_due_ms = None;
         self.fast_due_ms = None;
         self.followup_due_ms = None;
         self.pending_reason = None;
@@ -120,12 +127,18 @@ impl LiveSweepFsm {
         act
     }
 
-    /// Triggers a debounced dual-pass sweep (+500ms, +2000ms).
-    /// Leading-edge coalesces the fast pass (never pushes an already-imminent
-    /// +500ms sweep back) and trailing-edge extends the +2000ms follow-up pass.
+    /// Triggers a debounced dual-pass sweep (+500ms, +2000ms), or an immediate
+    /// next-turn sweep (+1ms) plus retries when `DisplayInUseState` changes
+    /// (`SweepReason::ClientState`).
+    /// Leading-edge coalesces earlier passes and trailing-edge extends the
+    /// +2000ms follow-up pass.
     pub fn trigger(&mut self, reason: SweepReason, now_ms: u64) -> SweepAction {
         if self.locked {
             return SweepAction::default();
+        }
+        let previous_due = self.next_due_ms();
+        if reason == SweepReason::ClientState {
+            self.immediate_due_ms.get_or_insert(now_ms);
         }
         let fast_target = now_ms.saturating_add(SWEEP_FAST_DELAY_MS);
         let followup_target = now_ms.saturating_add(SWEEP_FOLLOWUP_DELAY_MS);
@@ -143,7 +156,7 @@ impl LiveSweepFsm {
         let next_due = self.next_due_ms().unwrap_or(fast_target);
         SweepAction {
             run_now: None,
-            timer: if had_earlier_fast {
+            timer: if previous_due == Some(next_due) {
                 SweepTimerOp::Keep
             } else {
                 SweepTimerOp::ScheduleMs(next_due.saturating_sub(now_ms).max(1))
@@ -155,6 +168,7 @@ impl LiveSweepFsm {
     /// Called when the single reusable sweep timer fires at `now_ms`.
     pub fn on_timer_fired(&mut self, now_ms: u64) -> SweepAction {
         if self.locked {
+            self.immediate_due_ms = None;
             self.fast_due_ms = None;
             self.followup_due_ms = None;
             self.pending_reason = None;
@@ -166,6 +180,10 @@ impl LiveSweepFsm {
         }
 
         let mut fired = false;
+        if self.immediate_due_ms.is_some_and(|due| now_ms >= due) {
+            self.immediate_due_ms = None;
+            fired = true;
+        }
         if self.fast_due_ms.is_some_and(|due| now_ms >= due) {
             self.fast_due_ms = None;
             fired = true;
@@ -197,11 +215,14 @@ impl LiveSweepFsm {
     }
 
     fn next_due_ms(&self) -> Option<u64> {
-        match (self.fast_due_ms, self.followup_due_ms) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        [
+            self.immediate_due_ms,
+            self.fast_due_ms,
+            self.followup_due_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -350,6 +371,85 @@ mod tests {
         let f2 = fsm.on_timer_fired(12_100);
         assert_eq!(f2.run_now, Some(SweepReason::EventTapAdded));
         assert_eq!(f2.timer, SweepTimerOp::Cancel);
+    }
+
+    #[test]
+    fn client_state_preempts_pending_retry_and_coalesces_duplicates() {
+        let mut fsm = LiveSweepFsm::new();
+
+        // Ordinary AppLaunch stays on the debounced +500ms / +2000ms path.
+        assert_eq!(
+            fsm.trigger(SweepReason::AppLaunch, 0).timer,
+            SweepTimerOp::ScheduleMs(500)
+        );
+
+        // DisplayInUseState KVO update preempts pending +500ms retry immediately.
+        assert_eq!(
+            fsm.trigger(SweepReason::ClientState, 100).timer,
+            SweepTimerOp::ScheduleMs(1)
+        );
+        // Duplicate KVO burst before the 1ms timer fires coalesces cleanly.
+        assert_eq!(
+            fsm.trigger(SweepReason::ClientState, 101).timer,
+            SweepTimerOp::Keep
+        );
+
+        let immediate = fsm.on_timer_fired(102);
+        assert_eq!(immediate.run_now, Some(SweepReason::ClientState));
+        assert_eq!(immediate.timer, SweepTimerOp::ScheduleMs(398));
+
+        let fast = fsm.on_timer_fired(500);
+        assert_eq!(fast.run_now, Some(SweepReason::ClientState));
+        assert_eq!(fast.timer, SweepTimerOp::ScheduleMs(1_601));
+
+        let followup = fsm.on_timer_fired(2_101);
+        assert_eq!(followup.run_now, Some(SweepReason::ClientState));
+        assert_eq!(followup.timer, SweepTimerOp::Cancel);
+    }
+
+    #[test]
+    fn late_client_state_after_launch_retries_runs_immediately_unless_locked() {
+        let mut fsm = LiveSweepFsm::new();
+        fsm.trigger(SweepReason::AppLaunch, 0);
+        for now in [500, 2_000] {
+            fsm.on_timer_fired(now);
+        }
+
+        // Apple's ~10s delayed DisplayInUseState flush arrives well after +2s retries.
+        let act = fsm.trigger(SweepReason::ClientState, 10_200);
+        assert_eq!(act.timer, SweepTimerOp::ScheduleMs(1));
+        let fired = fsm.on_timer_fired(10_201);
+        assert_eq!(fired.run_now, Some(SweepReason::ClientState));
+        assert_eq!(fired.timer, SweepTimerOp::ScheduleMs(499));
+
+        // Locking clears pending immediate/fast/followup deadlines and suppresses new ones.
+        let lock = fsm.on_screen_locked();
+        assert_eq!(lock.timer, SweepTimerOp::Cancel);
+        assert_eq!(
+            fsm.trigger(SweepReason::ClientState, 10_300),
+            SweepAction::default()
+        );
+        // Late timer fire while locked also cancels cleanly.
+        let stale = fsm.on_timer_fired(10_301);
+        assert_eq!(stale.run_now, None);
+        assert_eq!(stale.timer, SweepTimerOp::Cancel);
+    }
+
+    #[test]
+    fn late_timer_coalesces_immediate_and_fast_passes() {
+        let mut fsm = LiveSweepFsm::new();
+        assert_eq!(
+            fsm.trigger(SweepReason::ClientState, 1_000).timer,
+            SweepTimerOp::ScheduleMs(1)
+        );
+        // If timer delivery is delayed past +500ms, both immediate and fast passes coalesce.
+        let late = fsm.on_timer_fired(1_600);
+        assert_eq!(late.run_now, Some(SweepReason::ClientState));
+        assert_eq!(late.timer, SweepTimerOp::ScheduleMs(1_400));
+
+        let followup = fsm.on_timer_fired(3_000);
+        assert_eq!(followup.run_now, Some(SweepReason::ClientState));
+        assert_eq!(followup.timer, SweepTimerOp::Cancel);
     }
 
     #[test]
